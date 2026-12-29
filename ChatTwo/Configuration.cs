@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Numerics;
 using ChatTwo.Code;
 using ChatTwo.GameFunctions.Types;
 using ChatTwo.Resources;
@@ -94,6 +95,8 @@ public class Configuration : IPluginConfiguration
     public bool AutoCollapseHistory = true;
     public bool ShowCwlsSidebarGroup = true;
     public bool HideEmptyCwlsSlots = true;
+    public bool HighlightUnreadCwls = true;
+    public Vector4 CwlsUnreadHighlightColor = new(0.71f, 0.61f, 1.0f, 1.0f);
     public bool Use24HourClock;
 
     public bool ShowEmotes = true;
@@ -195,6 +198,8 @@ public class Configuration : IPluginConfiguration
         AutoCollapseHistory = other.AutoCollapseHistory;
         ShowCwlsSidebarGroup = other.ShowCwlsSidebarGroup;
         HideEmptyCwlsSlots = other.HideEmptyCwlsSlots;
+        HighlightUnreadCwls = other.HighlightUnreadCwls;
+        CwlsUnreadHighlightColor = other.CwlsUnreadHighlightColor;
         Use24HourClock = other.Use24HourClock;
         ShowEmotes = other.ShowEmotes;
         BlockedEmotes = other.BlockedEmotes;

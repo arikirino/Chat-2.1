@@ -1036,8 +1036,10 @@ public partial class ChatLog : Window, IChatWindow
                         continue;
 
                     var isSelected = (Plugin.ActiveCwlsTab == null && Plugin.LastTab == tabI) || Plugin.WantedTab == tabI;
-                    var unread = isSelected || tab.UnreadMode == UnreadMode.None || tab.Unread == 0 ? "" : $" ({tab.Unread})";
-                    var clicked = ImGui.Selectable($"{tab.Name}{unread}###log-tab-{tabI}", isSelected);
+                    var showUnread = !isSelected && tab.UnreadMode != UnreadMode.None && tab.Unread > 0;
+                    var clicked = ImGui.Selectable($"{tab.Name}###log-tab-{tabI}", isSelected);
+                    if (showUnread)
+                        DrawSidebarUnreadBadge(tab.Unread, null);
                     DrawTabContextMenu(tab, tabI);
 
                     if (!clicked && Plugin.WantedTab != tabI)
@@ -1068,6 +1070,32 @@ public partial class ChatLog : Window, IChatWindow
         Plugin.WantedCwlsTab = null;
     }
 
+    private static void DrawSidebarUnreadBadge(uint unreadCount, Vector4? accentColor)
+    {
+        var itemMin = ImGui.GetItemRectMin();
+        var itemMax = ImGui.GetItemRectMax();
+        var badgeText = $"({unreadCount})";
+        var textSize = ImGui.CalcTextSize(badgeText);
+        var padX = 4f * ImGuiHelpers.GlobalScale;
+        var winRight = ImGui.GetWindowPos().X + ImGui.GetWindowContentRegionMax().X;
+        var badgeX = Math.Max(itemMin.X, winRight - textSize.X - padX);
+        var badgeY = itemMin.Y + (itemMax.Y - itemMin.Y - textSize.Y) * 0.5f;
+
+        var drawList = ImGui.GetWindowDrawList();
+        var bgCol = ImGui.GetStyle().Colors[(int)ImGuiCol.WindowBg];
+        var backdrop = ImGui.ColorConvertFloat4ToU32(new Vector4(bgCol.X, bgCol.Y, bgCol.Z, Math.Max(bgCol.W, 0.92f)));
+        drawList.AddRectFilled(
+            new Vector2(badgeX - padX, itemMin.Y),
+            new Vector2(winRight, itemMax.Y),
+            backdrop,
+            3f * ImGuiHelpers.GlobalScale);
+
+        var textCol = accentColor.HasValue
+            ? ImGui.ColorConvertFloat4ToU32(accentColor.Value)
+            : ImGui.GetColorU32(ImGuiCol.Text);
+        drawList.AddText(new Vector2(badgeX, badgeY), textCol, badgeText);
+    }
+
     private void DrawCwlsSidebarDropdown(Tab previousTab, ref bool hasTabSwitched)
     {
         uint totalUnread = 0;
@@ -1077,58 +1105,92 @@ public partial class ChatLog : Window, IChatWindow
                 totalUnread += Plugin.CwlsTabs[i].Unread;
         }
 
-        var headerLabel = totalUnread > 0
-            ? $"CWLS ({totalUnread})###cwls-sidebar-group"
-            : "CWLS###cwls-sidebar-group";
+        var highlightEnabled = Plugin.Config.HighlightUnreadCwls;
+        var highlightColor = Plugin.Config.CwlsUnreadHighlightColor;
+        var highlightHeader = highlightEnabled && totalUnread > 0;
 
-        using var tree = ImRaii.TreeNode(headerLabel, ImGuiTreeNodeFlags.SpanAvailWidth);
-        if (!tree.Success)
+        bool treeOpen;
+        using (ImRaii.PushColor(ImGuiCol.Text, highlightColor, highlightHeader))
+            treeOpen = ImGui.TreeNodeEx("CWLS###cwls-sidebar-group", ImGuiTreeNodeFlags.SpanAvailWidth);
+
+        if (totalUnread > 0)
+            DrawSidebarUnreadBadge(totalUnread, highlightEnabled ? highlightColor : null);
+
+        if (!treeOpen)
             return;
 
-        var drawnCount = 0;
-        for (var i = 0; i < Plugin.CwlsTabs.Length; i++)
+        try
         {
-            var cwlsTab = Plugin.CwlsTabs[i];
-            var cwlsName = Chat.GetCrossLinkshellName((uint)i);
-            var isEmpty = string.IsNullOrWhiteSpace(cwlsName);
-            var isSelected = Plugin.ActiveCwlsTab == i || Plugin.WantedCwlsTab == i;
 
-            if (Plugin.Config.HideEmptyCwlsSlots && isEmpty && !isSelected)
-                continue;
-
-            drawnCount++;
-            cwlsTab.Name = isEmpty ? $"CWLS {i + 1}" : $"[{i + 1}] {cwlsName}";
-
-            var unread = isSelected || cwlsTab.Unread == 0 ? "" : $" ({cwlsTab.Unread})";
-            var label = isEmpty
-                ? $"{i + 1}. (Empty){unread}###cwls-tab-{i}"
-                : $"{i + 1}. {cwlsName}{unread}###cwls-tab-{i}";
-
-            bool clicked;
-            using (ImRaii.PushColor(ImGuiCol.Text, ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled], isEmpty))
-                clicked = ImGui.Selectable(label, isSelected);
-
-            using (var ctx = ImRaii.ContextPopupItem($"cwls-context-menu-{i}"))
+            var drawnCount = 0;
+            for (var i = 0; i < Plugin.CwlsTabs.Length; i++)
             {
-                if (ctx.Success)
+                var cwlsTab = Plugin.CwlsTabs[i];
+                var cwlsName = Chat.GetCrossLinkshellName((uint)i);
+                var isEmpty = string.IsNullOrWhiteSpace(cwlsName);
+                var isSelected = Plugin.ActiveCwlsTab == i || Plugin.WantedCwlsTab == i;
+
+                if (Plugin.Config.HideEmptyCwlsSlots && isEmpty && !isSelected)
+                    continue;
+
+                drawnCount++;
+                cwlsTab.Name = isEmpty ? $"CWLS {i + 1}" : $"[{i + 1}] {cwlsName}";
+
+                var hasUnread = !isSelected && cwlsTab.Unread > 0;
+                var shouldHighlight = highlightEnabled && hasUnread;
+                var label = isEmpty
+                    ? $"{i + 1}. (Empty)###cwls-tab-{i}"
+                    : $"{i + 1}. {cwlsName}###cwls-tab-{i}";
+
+                var textCol = shouldHighlight
+                    ? highlightColor
+                    : isEmpty
+                        ? ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled]
+                        : ImGui.GetStyle().Colors[(int)ImGuiCol.Text];
+
+                bool clicked;
+                using (ImRaii.PushColor(ImGuiCol.Text, textCol))
+                    clicked = ImGui.Selectable(label, isSelected);
+
+                if (shouldHighlight)
                 {
-                    if (ImGui.Selectable("Clear log"))
-                        cwlsTab.Clear();
+                    var tint = ImGui.ColorConvertFloat4ToU32(highlightColor with { W = Math.Clamp(highlightColor.W * 0.18f, 0.05f, 0.35f) });
+                    ImGui.GetWindowDrawList().AddRectFilled(
+                        ImGui.GetItemRectMin(),
+                        ImGui.GetItemRectMax(),
+                        tint,
+                        2f * ImGuiHelpers.GlobalScale);
                 }
+
+                if (hasUnread)
+                    DrawSidebarUnreadBadge(cwlsTab.Unread, highlightEnabled ? highlightColor : null);
+
+                using (var ctx = ImRaii.ContextPopupItem($"cwls-context-menu-{i}"))
+                {
+                    if (ctx.Success)
+                    {
+                        if (ImGui.Selectable("Clear log"))
+                            cwlsTab.Clear();
+                    }
+                }
+
+                if (!clicked && Plugin.WantedCwlsTab != i)
+                    continue;
+
+                hasTabSwitched = Plugin.ActiveCwlsTab != i;
+                Plugin.ActiveCwlsTab = i;
+                cwlsTab.Unread = 0;
+                if (hasTabSwitched)
+                    TabSwitched(cwlsTab, previousTab);
             }
 
-            if (!clicked && Plugin.WantedCwlsTab != i)
-                continue;
-
-            hasTabSwitched = Plugin.ActiveCwlsTab != i;
-            Plugin.ActiveCwlsTab = i;
-            cwlsTab.Unread = 0;
-            if (hasTabSwitched)
-                TabSwitched(cwlsTab, previousTab);
+            if (drawnCount == 0)
+                ImGui.TextDisabled("No CWLS joined");
         }
-
-        if (drawnCount == 0)
-            ImGui.TextDisabled("No CWLS joined");
+        finally
+        {
+            ImGui.TreePop();
+        }
     }
 
     private void DrawTabContextMenu(Tab tab, int i)

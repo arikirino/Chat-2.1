@@ -38,6 +38,12 @@ public sealed class ChatLogConfig : ISettingsTab
                 {
                     using var indent2 = ImRaii.PushIndent();
                     ImGuiUtil.OptionCheckbox(ref Mutable.HideEmptyCwlsSlots, "Hide empty CWLS slots");
+                    ImGuiUtil.OptionCheckbox(ref Mutable.HighlightUnreadCwls, "Highlight unread CWLS");
+                    if (Mutable.HighlightUnreadCwls)
+                    {
+                        ImGui.SameLine();
+                        ImGui.ColorEdit4("##cwls-unread-color", ref Mutable.CwlsUnreadHighlightColor, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.AlphaBar);
+                    }
                 }
             }
             ImGui.Spacing();
