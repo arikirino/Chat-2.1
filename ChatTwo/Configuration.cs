@@ -142,6 +142,7 @@ public class Configuration : IPluginConfiguration
 
     // Migration safety
     public MigrationStatus MigrationStatus = MigrationStatus.NotStarted;
+    public bool ImportedFromChatTwo;
 
     public void UpdateFrom(Configuration other, bool backToOriginal)
     {
@@ -219,6 +220,7 @@ public class Configuration : IPluginConfiguration
         WebinterfacePort = other.WebinterfacePort;
         WebinterfaceMaxLinesToSend = other.WebinterfaceMaxLinesToSend;
         MigrationStatus = other.MigrationStatus;
+        ImportedFromChatTwo = other.ImportedFromChatTwo;
     }
 }
 

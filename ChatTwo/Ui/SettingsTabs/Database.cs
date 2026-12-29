@@ -132,6 +132,48 @@ public sealed class Database : ISettingsTab
                 DatabaseLastRefreshTicks = 0;
                 WrapperUtil.AddNotification(Language.Options_ClearDatabase_Success, NotificationType.Info);
             }
+
+            if (ChatTwoImporter.HasChatTwoData())
+            {
+                ImGui.Spacing();
+                if (ImGuiUtil.CtrlShiftButton("Import settings & database from Chat 2", "Ctrl+Shift: copies Chat 2 settings and merges its chat history into Chat 2.1"))
+                {
+                    try
+                    {
+                        var importedConfig = false;
+                        if (ChatTwoImporter.TryImportConfigFile(overwrite: true))
+                        {
+                            if (Plugin.Interface.GetPluginConfig() is Configuration loaded)
+                            {
+                                loaded.ImportedFromChatTwo = true;
+                                Plugin.Config.UpdateFrom(loaded, false);
+                                Mutable.UpdateFrom(loaded, false);
+                                Plugin.SaveConfig();
+                                importedConfig = true;
+                            }
+                        }
+
+                        var importedMsgs = 0;
+                        var srcDb = ChatTwoImporter.GetChatTwoDatabasePath();
+                        if (srcDb != null && File.Exists(srcDb))
+                            importedMsgs = Plugin.MessageManager.Store.ImportFromDatabase(srcDb);
+
+                        Plugin.MessageManager.ClearAllTabs();
+                        Plugin.MessageManager.FilterAllTabsAsync();
+                        DatabaseLastRefreshTicks = 0;
+
+                        var summary = importedConfig
+                            ? $"Imported Chat 2 settings and {importedMsgs:N0} messages."
+                            : $"Imported {importedMsgs:N0} messages from Chat 2.";
+                        WrapperUtil.AddNotification(summary, NotificationType.Success);
+                    }
+                    catch (Exception ex)
+                    {
+                        Plugin.Log.Error(ex, "Manual Chat 2 import failed");
+                        WrapperUtil.AddNotification("Failed to import from Chat 2. Check /xllog for details.", NotificationType.Error);
+                    }
+                }
+            }
         }
 
         ImGui.Spacing();

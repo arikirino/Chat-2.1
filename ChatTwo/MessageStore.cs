@@ -397,6 +397,81 @@ public class MessageStore : IDisposable
         return Convert.ToInt32(cmd.ExecuteScalar());
     }
 
+    /// <summary>
+    /// Merges messages from another ChatTwo SQLite database (v3+) into this store
+    /// without overwriting or deleting existing rows.
+    /// </summary>
+    public int ImportFromDatabase(string sourceDbPath)
+    {
+        if (!File.Exists(sourceDbPath))
+            return 0;
+
+        var tempCopy = Path.Combine(Path.GetTempPath(), $"chat21-import-{Guid.NewGuid():N}.db");
+        try
+        {
+            // Snapshot source via read-only backup so we never lock Chat 2's live DB and WAL is included.
+            var srcBuilder = new SqliteConnectionStringBuilder
+            {
+                DataSource = sourceDbPath,
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = false,
+                DefaultTimeout = 5,
+            };
+            var tmpBuilder = new SqliteConnectionStringBuilder
+            {
+                DataSource = tempCopy,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+                Pooling = false,
+                DefaultTimeout = 5,
+            };
+            using (var srcConn = new SqliteConnection(srcBuilder.ToString()))
+            using (var tmpConn = new SqliteConnection(tmpBuilder.ToString()))
+            {
+                srcConn.Open();
+                tmpConn.Open();
+                srcConn.BackupDatabase(tmpConn);
+            }
+
+            using var attachCmd = Connection.CreateCommand();
+            attachCmd.CommandText = "ATTACH DATABASE $Path AS import_src;";
+            attachCmd.Parameters.AddWithValue("$Path", tempCopy);
+            attachCmd.ExecuteNonQuery();
+
+            try
+            {
+                using var insertCmd = Connection.CreateCommand();
+                insertCmd.CommandTimeout = 120;
+                insertCmd.CommandText = @"
+                    INSERT OR IGNORE INTO main.messages (
+                        Id, Receiver, ContentId, Date, ChatType, SourceKind, TargetKind,
+                        Sender, Content, SenderSource, ContentSource, ExtraChatChannel, Deleted
+                    )
+                    SELECT
+                        Id, Receiver, ContentId, Date, ChatType, SourceKind, TargetKind,
+                        Sender, Content, SenderSource, ContentSource, ExtraChatChannel, Deleted
+                    FROM import_src.messages;
+                ";
+                return insertCmd.ExecuteNonQuery();
+            }
+            finally
+            {
+                Connection.Execute("DETACH DATABASE import_src;");
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tempCopy))
+                    File.Delete(tempCopy);
+            }
+            catch
+            {
+                // Ignore temp cleanup errors
+            }
+        }
+    }
+
     public void UpsertMessage(Message message)
     {
         using var cmd = Connection.CreateCommand();

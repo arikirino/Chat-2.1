@@ -131,7 +131,11 @@ public sealed class Plugin : IDalamudPlugin
         {
             GameStarted = Process.GetCurrentProcess().StartTime.ToUniversalTime();
 
+            // Automatically import settings from original Chat 2 on first launch (or upgrade from 1.42.x)
+            ChatTwoImporter.TryImportConfigFile(overwrite: false);
             Config = Interface.GetPluginConfig() as Configuration ?? new Configuration();
+            if (!Config.ImportedFromChatTwo && ChatTwoImporter.TryImportConfigFile(overwrite: true))
+                Config = Interface.GetPluginConfig() as Configuration ?? new Configuration();
 
             if (Config.Tabs.Count == 0)
                 Config.Tabs.Add(TabsUtil.VanillaGeneral);
@@ -153,7 +157,31 @@ public sealed class Plugin : IDalamudPlugin
             ExtraChat = new ExtraChat();
             FontManager = new FontManager();
 
+            // Automatically import database from original Chat 2 before opening store
+            if (!Config.ImportedFromChatTwo)
+                ChatTwoImporter.TryImportDatabaseFile(MessageManager.DatabasePath(), overwrite: false);
+
             MessageManager = new MessageManager(this); // Does it require UI?
+
+            if (!Config.ImportedFromChatTwo)
+            {
+                try
+                {
+                    var chatTwoDb = ChatTwoImporter.GetChatTwoDatabasePath();
+                    if (chatTwoDb != null && File.Exists(chatTwoDb) && MessageManager.Store.MessageCount() == 0)
+                    {
+                        var imported = MessageManager.Store.ImportFromDatabase(chatTwoDb);
+                        Log.Information($"Merged {imported} messages from Chat 2 database");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Error(ex, "Failed to merge Chat 2 database on first run");
+                }
+
+                Config.ImportedFromChatTwo = true;
+                SaveConfig();
+            }
 
             ChatLog = new ChatLog(this);
             SettingsWindow = new SettingsWindow(this);
