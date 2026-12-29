@@ -44,5 +44,5 @@ jobs:
       - name: Upload Plugin Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ChatTwo-latest
-          path: ChatTwo/bin/Release/ChatTwo/latest.zip
+          name: Chat21-latest
+          path: ChatTwo/bin/Release/Chat21/latest.zip
