@@ -30,6 +30,16 @@ public sealed class ChatLogConfig : ISettingsTab
             ImGui.Spacing();
 
             ImGuiUtil.OptionCheckbox(ref Mutable.SidebarTabView, Language.Options_SidebarTabView_Name, string.Format(Language.Options_SidebarTabView_Description, Plugin.PluginName));
+            if (Mutable.SidebarTabView)
+            {
+                using var _ = ImRaii.PushIndent();
+                ImGuiUtil.OptionCheckbox(ref Mutable.ShowCwlsSidebarGroup, "Show CWLS 1–8 dropdown in sidebar");
+                if (Mutable.ShowCwlsSidebarGroup)
+                {
+                    using var indent2 = ImRaii.PushIndent();
+                    ImGuiUtil.OptionCheckbox(ref Mutable.HideEmptyCwlsSlots, "Hide empty CWLS slots");
+                }
+            }
             ImGui.Spacing();
 
             ImGuiUtil.OptionCheckbox(ref Mutable.ShowNoviceNetwork, Language.Options_ShowNoviceNetwork_Name, Language.Options_ShowNoviceNetwork_Description);
@@ -48,6 +58,17 @@ public sealed class ChatLogConfig : ISettingsTab
             }
 
             ImGuiUtil.DragFloatVertical(Language.Options_WindowOpacity_Name, ref Mutable.WindowAlpha, .25f, 0f, 100f, $"{Mutable.WindowAlpha:N2}%%", ImGuiSliderFlags.AlwaysClamp);
+            ImGui.Spacing();
+
+            if (ImGuiUtil.InputIntVertical("Initial messages per tab", "Recent messages kept in memory per tab during normal use. Older messages stay in SQLite and load on demand.", ref Mutable.InitialMessagesPerTab))
+                Mutable.InitialMessagesPerTab = Math.Clamp(Mutable.InitialMessagesPerTab, 25, 2000);
+            ImGui.Spacing();
+
+            if (ImGuiUtil.InputIntVertical("History page size", "How many older messages to fetch each time you load more.", ref Mutable.HistoryPageSize))
+                Mutable.HistoryPageSize = Math.Clamp(Mutable.HistoryPageSize, 25, 2000);
+            ImGui.Spacing();
+
+            ImGuiUtil.OptionCheckbox(ref Mutable.AutoCollapseHistory, "Auto-collapse older messages", "Trims loaded history back to the initial count when you return to the bottom or switch tabs. Nothing is deleted from the database.");
             ImGui.Spacing();
 
             if (ImGuiUtil.InputIntVertical(Language.Options_MaxLinesToShow_Name, Language.Options_MaxLinesToShow_Description, ref Mutable.MaxLinesToRender))

@@ -22,7 +22,7 @@ namespace ChatTwo;
 // ReSharper disable once ClassNeverInstantiated.Global
 public sealed class Plugin : IDalamudPlugin
 {
-    public const string PluginName = "Chat 2";
+    public const string PluginName = "Chat 2.1";
 
     [PluginService] public static IPluginLog Log { get; private set; } = null!;
     [PluginService] public static IDalamudPluginInterface Interface { get; private set; } = null!;
@@ -76,13 +76,53 @@ public sealed class Plugin : IDalamudPlugin
     // Tab management needs to happen outside the chatlog window class for access reasons
     public int LastTab { get; set; }
     public int? WantedTab { get; set; }
+    public int? ActiveCwlsTab { get; set; }
+    public int? WantedCwlsTab { get; set; }
+    public Tab[] CwlsTabs { get; }
+    public IEnumerable<Tab> AllTabs => Config.Tabs.Concat(CwlsTabs);
+
     public Tab CurrentTab
     {
         get
         {
+            if (ActiveCwlsTab is >= 0 and < 8)
+                return CwlsTabs[ActiveCwlsTab.Value];
+
             var i = LastTab;
             return i > -1 && i < Config.Tabs.Count ? Config.Tabs[i] : new Tab();
         }
+    }
+
+    private static Tab[] CreateCwlsTabs()
+    {
+        Code.ChatType[] cwlsChatTypes =
+        [
+            Code.ChatType.CrossLinkshell1,
+            Code.ChatType.CrossLinkshell2,
+            Code.ChatType.CrossLinkshell3,
+            Code.ChatType.CrossLinkshell4,
+            Code.ChatType.CrossLinkshell5,
+            Code.ChatType.CrossLinkshell6,
+            Code.ChatType.CrossLinkshell7,
+            Code.ChatType.CrossLinkshell8,
+        ];
+
+        var tabs = new Tab[8];
+        for (var i = 0; i < 8; i++)
+        {
+            tabs[i] = new Tab
+            {
+                Name = $"CWLS {i + 1}",
+                SelectedChannels = new Dictionary<Code.ChatType, (Code.ChatSource, Code.ChatSource)>
+                {
+                    [cwlsChatTypes[i]] = (Code.ChatSourceExt.All, Code.ChatSourceExt.All),
+                },
+                Channel = Code.InputChannel.CrossLinkshell1 + (uint)i,
+                UnreadMode = UnreadMode.All,
+            };
+        }
+
+        return tabs;
     }
 
     public Plugin()
@@ -95,6 +135,8 @@ public sealed class Plugin : IDalamudPlugin
 
             if (Config.Tabs.Count == 0)
                 Config.Tabs.Add(TabsUtil.VanillaGeneral);
+
+            CwlsTabs = CreateCwlsTabs();
 
             LanguageChanged(Interface.UiLanguage);
             ImGuiUtil.Initialize(this);

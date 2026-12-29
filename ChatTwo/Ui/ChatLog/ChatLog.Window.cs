@@ -223,6 +223,7 @@ public partial class ChatLog : Window, IChatWindow
     }
 
     public void ChangeTab(int index) {
+        Plugin.ActiveCwlsTab = null;
         Plugin.WantedTab = index;
         InputHandler.LastActivityTime = InputHandler.FrameTime;
     }
@@ -237,6 +238,12 @@ public partial class ChatLog : Window, IChatWindow
 
     private void TabSwitched(Tab newTab, Tab previousTab)
     {
+        // Release expanded history from the tab we're leaving to keep memory & rendering light
+        if (Plugin.Config.AutoCollapseHistory && previousTab != newTab && previousTab.HistoryExpanded && !previousTab.PopOut)
+            previousTab.TrimToActiveWindow();
+
+        Plugin.MessageManager.EnsureTabLoadedAsync(newTab);
+
         // Use the fixed channel if set by the user, or set it to the current tabs channel if this tab wasn't accessed before
         if (newTab.Channel is not null)
             newTab.CurrentChannel.Channel = newTab.Channel.Value;
@@ -293,7 +300,7 @@ public partial class ChatLog : Window, IChatWindow
         }
 
         var currentTab = Plugin.CurrentTab; // local to avoid calling the getter repeatedly
-        var lastActivityTime = Plugin.Config.Tabs
+        var lastActivityTime = Plugin.AllTabs
             .Where(tab => !tab.PopOut && (tab.UnhideOnActivity || tab == currentTab))
             .Select(tab => tab.LastActivity)
             .Append( InputHandler.LastActivityTime)
@@ -597,22 +604,76 @@ public partial class ChatLog : Window, IChatWindow
 
     public void DrawMessageLog(Tab tab, PayloadHandler handler, float childHeight, bool switchedTab)
     {
+        Plugin.MessageManager.EnsureTabLoadedAsync(tab);
+
         using var child = ImRaii.Child("##chat2-messages", new Vector2(-1, childHeight));
         if (!child.Success)
             return;
 
+        var jumpToBottom = DrawHistoryHeader(tab);
+
         if (tab.DisplayTimestamp && Plugin.Config.PrettierTimestamps)
-            DrawLogTableStyle(tab, handler, switchedTab);
+            DrawLogTableStyle(tab, handler, switchedTab || jumpToBottom);
         else
-            DrawLogNormalStyle(tab, handler, switchedTab);
+            DrawLogNormalStyle(tab, handler, switchedTab || jumpToBottom);
+    }
+
+    private bool DrawHistoryHeader(Tab tab)
+    {
+        var jumpToBottom = false;
+        if (!tab.IsLoadingHistory && !tab.HasOlderHistory && !tab.HistoryExpanded)
+            return false;
+
+        using var id = ImRaii.PushId("history-header");
+        if (tab.IsLoadingHistory)
+        {
+            ImGui.TextDisabled("Loading older messages...");
+        }
+        else if (tab.HasOlderHistory)
+        {
+            if (ImGui.SmallButton($"Load older messages (+{Plugin.Config.HistoryPageSize})"))
+            {
+                Guid? anchorId = null;
+                try
+                {
+                    using var msgs = tab.Messages.GetReadOnly(1);
+                    if (msgs.Count > 0)
+                        anchorId = msgs[0].Id;
+                }
+                catch (ApplicationException)
+                {
+                }
+
+                Plugin.MessageManager.LoadOlderMessagesAsync(tab, anchorId, ImGui.GetFrameHeightWithSpacing());
+            }
+        }
+
+        if (tab.HistoryExpanded)
+        {
+            if (tab.IsLoadingHistory || tab.HasOlderHistory)
+                ImGui.SameLine();
+
+            if (ImGui.SmallButton("Back to latest"))
+            {
+                tab.TrimToActiveWindow();
+                jumpToBottom = true;
+            }
+        }
+
+        ImGui.Separator();
+        return jumpToBottom;
     }
 
     private void DrawLogNormalStyle(Tab tab, PayloadHandler handler, bool switchedTab)
     {
+        bool restoredAnchor;
         using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, Vector2.Zero))
-            DrawMessages(tab, handler, false);
+            restoredAnchor = DrawMessages(tab, handler, false);
 
-        if (switchedTab || ImGui.GetScrollY() >= ImGui.GetScrollMaxY())
+        var atBottom = ImGui.GetScrollY() >= ImGui.GetScrollMaxY() - 2f;
+        HandleAutoCollapseAtBottom(tab, atBottom, switchedTab);
+
+        if (!restoredAnchor && (switchedTab || atBottom))
             ImGui.SetScrollHereY(1f);
 
         handler.Draw();
@@ -634,14 +695,17 @@ public partial class ChatLog : Window, IChatWindow
             ImGui.TableSetupColumn("timestamps", ImGuiTableColumnFlags.WidthFixed);
             ImGui.TableSetupColumn("messages", ImGuiTableColumnFlags.WidthStretch);
 
-            DrawMessages(tab, handler, true, compact, oldCellPadding.Y);
+            var restoredAnchor = DrawMessages(tab, handler, true, compact, oldCellPadding.Y);
 
             using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, oldItemSpacing))
             using (ImRaii.PushStyle(ImGuiStyleVar.CellPadding, oldCellPadding))
             {
                 // Custom styles can have cellPadding that go above 4, which GetScrollY isn't respecting
                 var cellPaddingOffset = !compact && oldCellPadding.Y > 4f ? oldCellPadding.Y - 4f : 0f;
-                if (switchedTab || ImGui.GetScrollY() + cellPaddingOffset >= ImGui.GetScrollMaxY())
+                var atBottom = ImGui.GetScrollY() + cellPaddingOffset >= ImGui.GetScrollMaxY() - 2f;
+                HandleAutoCollapseAtBottom(tab, atBottom, switchedTab);
+
+                if (!restoredAnchor && (switchedTab || atBottom))
                     ImGui.SetScrollHereY(1f);
 
                 handler.Draw();
@@ -649,12 +713,52 @@ public partial class ChatLog : Window, IChatWindow
         }
     }
 
-    private void DrawMessages(Tab tab, PayloadHandler handler, bool isTable, bool moreCompact = false, float oldCellPaddingY = 0)
+    private void HandleAutoCollapseAtBottom(Tab tab, bool atBottom, bool switchedTab)
     {
+        if (!Plugin.Config.AutoCollapseHistory || !tab.HistoryExpanded)
+        {
+            tab.BottomPinnedSince = 0;
+            return;
+        }
+
+        if (atBottom && !switchedTab)
+        {
+            if (tab.BottomPinnedSince == 0)
+                tab.BottomPinnedSince = InputHandler.FrameTime;
+            else if (InputHandler.FrameTime - tab.BottomPinnedSince >= 1500)
+                tab.TrimToActiveWindow();
+        }
+        else
+        {
+            tab.BottomPinnedSince = 0;
+        }
+    }
+
+    private static void EmitVerticalSpacer(float height, bool isTable, float rowPaddingY)
+    {
+        if (height <= 0.5f)
+            return;
+
+        if (isTable)
+        {
+            ImGui.TableNextRow();
+            ImGui.TableSetColumnIndex(1);
+            height = Math.Max(0f, height - rowPaddingY);
+        }
+
+        if (height > 0.5f)
+            ImGui.Dummy(new Vector2(1f, height));
+    }
+
+    private bool DrawMessages(Tab tab, PayloadHandler handler, bool isTable, bool moreCompact = false, float oldCellPaddingY = 0)
+    {
+        var restoredAnchor = false;
         try
         {
             // This may produce ApplicationException which is catched below.
             using var messages = tab.Messages.GetReadOnly(3);
+            if (messages.Count == 0)
+                return false;
 
             var reset = false;
             if (LastResize is { IsRunning: true, Elapsed.TotalSeconds: > 0.25 })
@@ -664,100 +768,136 @@ public partial class ChatLog : Window, IChatWindow
                 reset = true;
             }
 
-            var lastPosY = ImGui.GetCursorPosY();
-            var lastTimestamp = string.Empty;
-            int? lastMessageHash = null;
-            var sameCount = 0;
-
-            var maxLines = Plugin.Config.MaxLinesToRender;
+            var maxLines = Math.Max(Plugin.Config.MaxLinesToRender, Plugin.Config.InitialMessagesPerTab);
             var startLine = messages.Count > maxLines ? messages.Count - maxLines : 0;
-            for (var i = startLine; i < messages.Count; i++)
+
+            if (reset)
             {
-                var message = messages[i];
-                if (reset)
+                for (var i = startLine; i < messages.Count; i++)
                 {
-                    message.Height[tab.Identifier] = null;
-                    message.IsVisible[tab.Identifier] = false;
+                    messages[i].Height[tab.Identifier] = null;
+                    messages[i].IsVisible[tab.Identifier] = false;
+                }
+            }
+
+            // Build display list (collapsed runs when enabled, otherwise direct indices).
+            var collapseDuplicates = Plugin.Config.CollapseDuplicateMessages;
+            var displayCount = messages.Count - startLine;
+            List<(int Index, int RepeatCount)>? collapsed = null;
+            if (collapseDuplicates)
+            {
+                collapsed = new List<(int, int)>(displayCount);
+                int? lastHash = null;
+                for (var i = startLine; i < messages.Count; i++)
+                {
+                    var h = messages[i].Hash;
+                    if (lastHash == h && collapsed.Count > 0)
+                    {
+                        var last = collapsed[^1];
+                        collapsed[^1] = (last.Index, last.RepeatCount + 1);
+                    }
+                    else
+                    {
+                        collapsed.Add((i, 1));
+                        lastHash = h;
+                    }
                 }
 
-                if (Plugin.Config.CollapseDuplicateMessages)
+                displayCount = collapsed.Count;
+            }
+
+            if (displayCount == 0)
+                return false;
+
+            var rowPaddingY = isTable && !moreCompact ? oldCellPaddingY * 2f : 0f;
+            var defaultRowHeight = ImGui.GetTextLineHeightWithSpacing() + rowPaddingY;
+
+            // Compute visible range in pure C# math — O(visible) ImGui calls per frame.
+            var scrollY = ImGui.GetScrollY();
+            var viewHeight = ImGui.GetWindowHeight();
+            var baseCursorY = ImGui.GetCursorPosY();
+            var topCull = Math.Max(0f, scrollY - baseCursorY - viewHeight * 0.5f);
+            var bottomCull = Math.Max(0f, scrollY - baseCursorY + viewHeight * 1.5f);
+
+            var anchorId = tab.AnchorMessageId;
+            float? anchorY = null;
+
+            var firstVisible = -1;
+            var lastVisible = displayCount - 1;
+            var topSpacerHeight = 0f;
+            var bottomSpacerHeight = 0f;
+            var y = 0f;
+
+            for (var d = 0; d < displayCount; d++)
+            {
+                var msgIndex = collapsed != null ? collapsed[d].Index : startLine + d;
+                var msg = messages[msgIndex];
+                var h = msg.Height.TryGetValue(tab.Identifier, out var cachedH) && cachedH.HasValue
+                    ? cachedH.Value + rowPaddingY
+                    : defaultRowHeight;
+
+                if (anchorId.HasValue && msg.Id == anchorId.Value)
+                    anchorY = baseCursorY + y;
+
+                if (firstVisible == -1)
                 {
-                    var messageHash = message.Hash;
-                    var same = lastMessageHash == messageHash;
-                    if (same)
+                    if (y + h >= topCull)
                     {
-                        sameCount += 1;
-                        message.IsVisible[tab.Identifier] = false;
-                        if (i != messages.Count - 1)
-                            continue;
+                        firstVisible = d;
+                        topSpacerHeight = y;
+                    }
+                }
+                else if (y > bottomCull)
+                {
+                    lastVisible = d - 1;
+                    // Sum remaining heights for bottom spacer
+                    for (var r = d; r < displayCount; r++)
+                    {
+                        var rIdx = collapsed != null ? collapsed[r].Index : startLine + r;
+                        var rMsg = messages[rIdx];
+                        var rh = rMsg.Height.TryGetValue(tab.Identifier, out var rCached) && rCached.HasValue
+                            ? rCached.Value + rowPaddingY
+                            : defaultRowHeight;
+                        if (anchorId.HasValue && !anchorY.HasValue && rMsg.Id == anchorId.Value)
+                            anchorY = baseCursorY + y + bottomSpacerHeight;
+                        bottomSpacerHeight += rh;
                     }
 
-                    if (sameCount > 0)
-                    {
-                        ImGui.SameLine();
-                        InputHandler.ChunkHandler.DrawChunks(
-                            [new TextChunk(ChunkSource.None, null, $" ({sameCount + 1}x)") { FallbackColor = ChatType.System, Italic = true }],
-                            true,
-                            handler,
-                            ImGui.GetContentRegionAvail().X
-                        );
-                        sameCount = 0;
-                    }
-
-                    lastMessageHash = messageHash;
-                    if (same && i == messages.Count - 1)
-                        continue;
+                    break;
                 }
 
-                // go to next row
+                y += h;
+            }
+
+            if (firstVisible == -1)
+            {
+                firstVisible = Math.Max(0, displayCount - 1);
+                topSpacerHeight = Math.Max(0f, y - defaultRowHeight);
+            }
+
+            if (anchorY.HasValue)
+            {
+                ImGui.SetScrollY(Math.Max(0f, anchorY.Value - tab.AnchorOffsetFromTop));
+                tab.AnchorMessageId = null;
+                restoredAnchor = true;
+            }
+
+            EmitVerticalSpacer(topSpacerHeight, isTable, rowPaddingY);
+
+            var lastTimestamp = string.Empty;
+            for (var d = firstVisible; d <= lastVisible; d++)
+            {
+                var msgIndex = collapsed != null ? collapsed[d].Index : startLine + d;
+                var repeatCount = collapsed != null ? collapsed[d].RepeatCount : 1;
+                var message = messages[msgIndex];
+
                 if (isTable)
-                    ImGui.TableNextColumn();
+                    ImGui.TableNextRow();
 
-                // Set the height of the previous message. `lastPosY` is set to
-                // the top of the previous message, and the current cursor is at
-                // the top of the current message.
-                if (i > 0)
-                {
-                    var prevMessage = messages[i - 1];
-                    prevMessage.Height.TryGetValue(tab.Identifier, out var prevHeight);
-                    if (prevHeight == null || (prevMessage.IsVisible.TryGetValue(tab.Identifier, out var prevVisible) && prevVisible))
-                    {
-                        var newHeight = ImGui.GetCursorPosY() - lastPosY;
+                var rowStartY = ImGui.GetCursorPosY();
 
-                        // Remove the padding from the bottom of the previous row and the top of the current row.
-                        if (isTable && !moreCompact)
-                            newHeight -= oldCellPaddingY * 2;
-
-                        if (newHeight != 0)
-                            prevMessage.Height[tab.Identifier] = newHeight;
-                    }
-                }
-                lastPosY = ImGui.GetCursorPosY();
-
-                // message has rendered once
-                // message isn't visible, so render dummy
-                message.Height.TryGetValue(tab.Identifier, out var height);
-                message.IsVisible.TryGetValue(tab.Identifier, out var visible);
-                if (height != null && !visible)
-                {
-                    var beforeDummy = ImGui.GetCursorPos();
-
-                    // skip to the message column for vis test
-                    if (isTable)
-                        ImGui.TableNextColumn();
-
-                    ImGui.Dummy(new Vector2(10f, height.Value));
-
-                    var nowVisible = ImGui.IsItemVisible();
-                    if (!nowVisible)
-                        continue;
-
-                    if (isTable)
-                        ImGui.TableSetColumnIndex(0);
-
-                    ImGui.SetCursorPos(beforeDummy);
-                    message.IsVisible[tab.Identifier] = nowVisible;
-                }
+                if (isTable)
+                    ImGui.TableSetColumnIndex(0);
 
                 if (tab.DisplayTimestamp)
                 {
@@ -770,17 +910,11 @@ public partial class ChatLog : Window, IChatWindow
                             lastTimestamp = timestamp;
                             ImGui.TextUnformatted(timestamp);
 
-                            // We use an IsItemHovered() check here instead of
-                            // just calling Tooltip() to avoid computing the
-                            // tooltip string for all visible items on every
-                            // frame.
                             if (ImGui.IsItemHovered())
                                 ImGuiUtil.Tooltip(localTime.ToString("F"));
                         }
                         else
                         {
-                            // Avoids rendering issues caused by emojis in
-                            // message content.
                             ImGui.TextUnformatted("");
                         }
                     }
@@ -792,7 +926,7 @@ public partial class ChatLog : Window, IChatWindow
                 }
 
                 if (isTable)
-                    ImGui.TableNextColumn();
+                    ImGui.TableSetColumnIndex(1);
 
                 var lineWidth = ImGui.GetContentRegionAvail().X;
                 if (message.Sender.Count > 0)
@@ -801,14 +935,30 @@ public partial class ChatLog : Window, IChatWindow
                     ImGui.SameLine();
                 }
 
-                // We need to draw something otherwise the item visibility check below won't work.
                 if (message.Content.Count == 0)
                     InputHandler.ChunkHandler.DrawChunks([new TextChunk(ChunkSource.Content, null, " ")], true, handler, lineWidth);
                 else
                     InputHandler.ChunkHandler.DrawChunks(message.Content, true, handler, lineWidth);
 
+                if (repeatCount > 1)
+                {
+                    ImGui.SameLine();
+                    InputHandler.ChunkHandler.DrawChunks(
+                        [new TextChunk(ChunkSource.None, null, $" ({repeatCount}x)") { FallbackColor = ChatType.System, Italic = true }],
+                        true,
+                        handler,
+                        ImGui.GetContentRegionAvail().X
+                    );
+                }
+
+                var measuredHeight = ImGui.GetCursorPosY() - rowStartY;
+                if (measuredHeight > 0.5f)
+                    message.Height[tab.Identifier] = measuredHeight;
+
                 message.IsVisible[tab.Identifier] = ImGui.IsItemVisible();
             }
+
+            EmitVerticalSpacer(bottomSpacerHeight, isTable, rowPaddingY);
         }
         catch (ApplicationException)
         {
@@ -819,6 +969,8 @@ public partial class ChatLog : Window, IChatWindow
         {
             Plugin.Log.Warning(ex, "Error drawing chat log");
         }
+
+        return restoredAnchor;
     }
 
     private void DrawTabBar()
@@ -834,7 +986,7 @@ public partial class ChatLog : Window, IChatWindow
             if (tab.PopOut)
                 continue;
 
-            var unread = tabI == Plugin.LastTab || tab.UnreadMode == UnreadMode.None || tab.Unread == 0 ? "" : $" ({tab.Unread})";
+            var unread = (Plugin.ActiveCwlsTab == null && tabI == Plugin.LastTab) || tab.UnreadMode == UnreadMode.None || tab.Unread == 0 ? "" : $" ({tab.Unread})";
             var flags = ImGuiTabItemFlags.None;
             if (Plugin.WantedTab == tabI)
                 flags |= ImGuiTabItemFlags.SetSelected;
@@ -845,7 +997,8 @@ public partial class ChatLog : Window, IChatWindow
             if (!tabItem.Success)
                 continue;
 
-            var hasTabSwitched = Plugin.LastTab != tabI;
+            var hasTabSwitched = Plugin.ActiveCwlsTab != null || Plugin.LastTab != tabI;
+            Plugin.ActiveCwlsTab = null;
             Plugin.LastTab = tabI;
 
             if (hasTabSwitched)
@@ -860,7 +1013,6 @@ public partial class ChatLog : Window, IChatWindow
 
     private void DrawTabSidebar()
     {
-        var currentTab = -1;
         using var tabTable = ImRaii.Table("tabs-table", 2, ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.Resizable);
         if (!tabTable.Success)
             return;
@@ -883,34 +1035,100 @@ public partial class ChatLog : Window, IChatWindow
                     if (tab.PopOut)
                         continue;
 
-                    var unread = tabI == Plugin.LastTab || tab.UnreadMode == UnreadMode.None || tab.Unread == 0 ? "" : $" ({tab.Unread})";
-                    var clicked = ImGui.Selectable($"{tab.Name}{unread}###log-tab-{tabI}", Plugin.LastTab == tabI || Plugin.WantedTab == tabI);
+                    var isSelected = (Plugin.ActiveCwlsTab == null && Plugin.LastTab == tabI) || Plugin.WantedTab == tabI;
+                    var unread = isSelected || tab.UnreadMode == UnreadMode.None || tab.Unread == 0 ? "" : $" ({tab.Unread})";
+                    var clicked = ImGui.Selectable($"{tab.Name}{unread}###log-tab-{tabI}", isSelected);
                     DrawTabContextMenu(tab, tabI);
 
                     if (!clicked && Plugin.WantedTab != tabI)
                         continue;
 
-                    currentTab = tabI;
-                    hasTabSwitched = Plugin.LastTab != tabI;
+                    hasTabSwitched = Plugin.ActiveCwlsTab != null || Plugin.LastTab != tabI;
+                    Plugin.ActiveCwlsTab = null;
                     Plugin.LastTab = tabI;
                     if (hasTabSwitched)
                         TabSwitched(tab, previousTab);
+                }
+
+                if (Plugin.Config.ShowCwlsSidebarGroup)
+                {
+                    ImGui.Separator();
+                    DrawCwlsSidebarDropdown(previousTab, ref hasTabSwitched);
                 }
             }
         }
 
         ImGui.TableNextColumn();
 
-        if (currentTab == -1 && Plugin.LastTab < Plugin.Config.Tabs.Count)
-        {
-            currentTab = Plugin.LastTab;
-            Plugin.Config.Tabs[currentTab].Unread = 0;
-        }
-
-        if (currentTab > -1)
-            DrawMessageLog(Plugin.Config.Tabs[currentTab], InputHandler.PayloadHandler, childHeight, hasTabSwitched);
+        var activeTab = Plugin.CurrentTab;
+        activeTab.Unread = 0;
+        DrawMessageLog(activeTab, InputHandler.PayloadHandler, childHeight, hasTabSwitched);
 
         Plugin.WantedTab = null;
+        Plugin.WantedCwlsTab = null;
+    }
+
+    private void DrawCwlsSidebarDropdown(Tab previousTab, ref bool hasTabSwitched)
+    {
+        uint totalUnread = 0;
+        for (var i = 0; i < Plugin.CwlsTabs.Length; i++)
+        {
+            if (Plugin.ActiveCwlsTab != i)
+                totalUnread += Plugin.CwlsTabs[i].Unread;
+        }
+
+        var headerLabel = totalUnread > 0
+            ? $"CWLS ({totalUnread})###cwls-sidebar-group"
+            : "CWLS###cwls-sidebar-group";
+
+        using var tree = ImRaii.TreeNode(headerLabel, ImGuiTreeNodeFlags.SpanAvailWidth);
+        if (!tree.Success)
+            return;
+
+        var drawnCount = 0;
+        for (var i = 0; i < Plugin.CwlsTabs.Length; i++)
+        {
+            var cwlsTab = Plugin.CwlsTabs[i];
+            var cwlsName = Chat.GetCrossLinkshellName((uint)i);
+            var isEmpty = string.IsNullOrWhiteSpace(cwlsName);
+            var isSelected = Plugin.ActiveCwlsTab == i || Plugin.WantedCwlsTab == i;
+
+            if (Plugin.Config.HideEmptyCwlsSlots && isEmpty && !isSelected)
+                continue;
+
+            drawnCount++;
+            cwlsTab.Name = isEmpty ? $"CWLS {i + 1}" : $"[{i + 1}] {cwlsName}";
+
+            var unread = isSelected || cwlsTab.Unread == 0 ? "" : $" ({cwlsTab.Unread})";
+            var label = isEmpty
+                ? $"{i + 1}. (Empty){unread}###cwls-tab-{i}"
+                : $"{i + 1}. {cwlsName}{unread}###cwls-tab-{i}";
+
+            bool clicked;
+            using (ImRaii.PushColor(ImGuiCol.Text, ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled], isEmpty))
+                clicked = ImGui.Selectable(label, isSelected);
+
+            using (var ctx = ImRaii.ContextPopupItem($"cwls-context-menu-{i}"))
+            {
+                if (ctx.Success)
+                {
+                    if (ImGui.Selectable("Clear log"))
+                        cwlsTab.Clear();
+                }
+            }
+
+            if (!clicked && Plugin.WantedCwlsTab != i)
+                continue;
+
+            hasTabSwitched = Plugin.ActiveCwlsTab != i;
+            Plugin.ActiveCwlsTab = i;
+            cwlsTab.Unread = 0;
+            if (hasTabSwitched)
+                TabSwitched(cwlsTab, previousTab);
+        }
+
+        if (drawnCount == 0)
+            ImGui.TextDisabled("No CWLS joined");
     }
 
     private void DrawTabContextMenu(Tab tab, int i)

@@ -161,6 +161,21 @@ public class MessageStore : IDisposable
         return conn;
     }
 
+    private SqliteConnection OpenReadConnection()
+    {
+        var uriBuilder = new SqliteConnectionStringBuilder
+        {
+            DataSource = DbPath,
+            DefaultTimeout = 5,
+            Pooling = false,
+            Mode = SqliteOpenMode.ReadOnly,
+        };
+
+        var conn = new SqliteConnection(uriBuilder.ToString());
+        conn.Open();
+        return conn;
+    }
+
     private void Migrate()
     {
         // Get current user_version.
@@ -179,13 +194,19 @@ public class MessageStore : IDisposable
                 migrationsToDo.Add(Migrate1);
                 migrationsToDo.Add(Migrate2);
                 migrationsToDo.Add(Migrate3);
+                migrationsToDo.Add(Migrate4);
                 break;
             case 1:
                 migrationsToDo.Add(Migrate2);
                 migrationsToDo.Add(Migrate3);
+                migrationsToDo.Add(Migrate4);
                 break;
             case 2:
                 migrationsToDo.Add(Migrate3);
+                migrationsToDo.Add(Migrate4);
+                break;
+            case 3:
+                migrationsToDo.Add(Migrate4);
                 break;
         }
 
@@ -325,6 +346,19 @@ public class MessageStore : IDisposable
             Plugin.Config.MigrationStatus = MigrationStatus.Finished;
             Plugin.SaveConfig();
         }
+    }
+
+    private void Migrate4()
+    {
+        Plugin.Log.Information("Running migration 4: Adding composite indexes for paged tab history");
+        Connection.Execute(@"
+            CREATE INDEX IF NOT EXISTS idx_messages_receiver_date
+                ON messages (Receiver, Deleted, Date DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_receiver_chattype_date
+                ON messages (Receiver, Deleted, ChatType, Date DESC);
+        ");
+
+        SetMigrationVersion(4);
     }
 
     private void SetMigrationVersion(int version)
@@ -479,6 +513,168 @@ public class MessageStore : IDisposable
         cmd.Parameters.AddWithValue("$Count", count);
 
         return new MessageEnumerator(cmd.ExecuteReader());
+    }
+
+    /// <summary>
+    /// Fetches a single page of messages matching a tab, ordered oldest-to-newest.
+    /// Uses a read-only WAL connection so history paging never blocks incoming chat writes.
+    /// </summary>
+    public List<Message> GetMessagesForTab(
+        Tab tab,
+        ulong? receiver,
+        DateTimeOffset? since,
+        DateTimeOffset? before,
+        int limit,
+        IReadOnlySet<Guid>? excludeIds,
+        out bool hasMore,
+        out List<Guid> failedIds)
+    {
+        hasMore = false;
+        failedIds = [];
+        if (limit <= 0)
+            return [];
+
+        var channelFilter = BuildSqlChannelFilter(tab);
+        if (channelFilter is { Count: 0 })
+            return [];
+
+        var matched = new List<Message>(limit + 1);
+        var seen = excludeIds != null ? new HashSet<Guid>(excludeIds) : new HashSet<Guid>();
+        var cursorBeforeMs = before?.ToUnixTimeMilliseconds();
+        var sinceMs = since?.ToUnixTimeMilliseconds();
+
+        // Read in bounded batches so even heavily post-filtered tabs stay responsive.
+        var batchSize = Math.Clamp(limit * 2, 100, 1000);
+        const int maxBatches = 5;
+
+        using var conn = OpenReadConnection();
+        var exhausted = false;
+
+        for (var batch = 0; batch < maxBatches && matched.Count <= limit; batch++)
+        {
+            var whereClauses = new List<string> { "Deleted = false" };
+            if (receiver != null)
+                whereClauses.Add("Receiver = $Receiver");
+            if (sinceMs != null)
+                whereClauses.Add("Date >= $Since");
+            if (cursorBeforeMs != null)
+                whereClauses.Add("Date <= $Before");
+            if (channelFilter != null)
+                whereClauses.Add($"ChatType IN ({string.Join(", ", channelFilter)})");
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+                SELECT
+                    Id,
+                    Receiver,
+                    ContentId,
+                    Date,
+                    ChatType,
+                    SourceKind,
+                    TargetKind,
+                    Sender,
+                    Content,
+                    SenderSource,
+                    ContentSource,
+                    ExtraChatChannel
+                FROM messages
+                WHERE " + string.Join(" AND ", whereClauses) + @"
+                ORDER BY Date DESC
+                LIMIT $BatchSize;
+            ";
+            cmd.CommandTimeout = 30;
+
+            if (receiver != null)
+                cmd.Parameters.AddWithValue("$Receiver", receiver.Value);
+            if (sinceMs != null)
+                cmd.Parameters.AddWithValue("$Since", sinceMs.Value);
+            if (cursorBeforeMs != null)
+                cmd.Parameters.AddWithValue("$Before", cursorBeforeMs.Value);
+            cmd.Parameters.AddWithValue("$BatchSize", batchSize);
+
+            var rowsRead = 0;
+            long? oldestRowMs = null;
+
+            using var enumerator = new MessageEnumerator(cmd.ExecuteReader());
+            foreach (var msg in enumerator)
+            {
+                rowsRead++;
+                oldestRowMs = msg.Date.ToUnixTimeMilliseconds();
+
+                if (!seen.Add(msg.Id))
+                    continue;
+
+                if (!tab.Matches(msg))
+                    continue;
+
+                matched.Add(msg);
+                if (matched.Count > limit)
+                    break;
+            }
+
+            if (enumerator.DidError)
+                failedIds.AddRange(enumerator.FailedMessageIds());
+
+            if (matched.Count > limit)
+            {
+                hasMore = true;
+                matched.RemoveAt(matched.Count - 1);
+                break;
+            }
+
+            if (rowsRead < batchSize || oldestRowMs == null)
+            {
+                exhausted = true;
+                break;
+            }
+
+            // Advance cursor strictly past the oldest row timestamp to guarantee progress.
+            var nextCursor = oldestRowMs.Value - 1;
+            if (cursorBeforeMs != null && nextCursor >= cursorBeforeMs.Value)
+            {
+                exhausted = true;
+                break;
+            }
+
+            cursorBeforeMs = nextCursor;
+        }
+
+        if (!exhausted && !hasMore)
+            hasMore = true;
+
+        matched.Reverse();
+        return matched;
+    }
+
+    /// <summary>
+    /// Returns the set of SQL ChatType integer values that can match this tab,
+    /// or null if no SQL-level ChatType filter should be applied.
+    /// </summary>
+    private static HashSet<int>? BuildSqlChannelFilter(Tab tab)
+    {
+        if (tab.ExtraChatAll || tab.ExtraChatChannels.Count > 0)
+            return null;
+
+        if (tab.Channel == InputChannel.Tell && tab.TellTarget.IsSet())
+        {
+            if (tab.AllSenderMessages)
+                return null;
+
+            return [(int)ChatType.TellIncoming, (int)ChatType.TellOutgoing];
+        }
+
+        if (tab.SelectedChannels.Count == 0)
+            return [];
+
+        var types = new HashSet<int>(tab.SelectedChannels.Count + 16);
+        foreach (var chatType in tab.SelectedChannels.Keys)
+            types.Add((int)chatType);
+
+        // Message.Matches always allows GM messages regardless of SelectedChannels.
+        for (var gm = (int)ChatType.GmTell; gm <= (int)ChatType.GmNoviceNetwork; gm++)
+            types.Add(gm);
+
+        return types;
     }
 
     /// <summary>

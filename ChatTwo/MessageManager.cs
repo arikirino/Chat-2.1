@@ -155,42 +155,26 @@ public class MessageManager : IAsyncDisposable
 
     public void ClearAllTabs()
     {
-        foreach (var tab in Plugin.Config.Tabs)
-            tab.Clear();
+        foreach (var tab in Plugin.AllTabs)
+            tab.ResetHistoryState();
     }
 
     public void FilterAllTabs()
     {
-        DateTimeOffset? since = null;
-        if (!Plugin.Config.FilterIncludePreviousSessions)
-            since = Plugin.GameStarted;
+        // Reset all tabs so inactive tabs don't hold thousands of messages in RAM,
+        // and only load the initial lightweight window for visible tabs right now.
+        foreach (var tab in Plugin.AllTabs)
+            tab.ResetHistoryState();
 
-        using var messages = Store.GetMostRecentMessages(CurrentContentId, since);
-
-        // We store the pending messages to be added to the chat log in a
-        // temporary list, and apply them all at once after filtering.
-        var pendingTabs = Plugin.Config.Tabs.Select(tab => (tab, new List<Message>())).ToList();
-        foreach (var message in messages)
-            foreach (var (_, pendingMessages) in pendingTabs.Where(ptab => ptab.Item1.Matches(message)))
-                pendingMessages.Add(message);
-
-        // Apply the messages to the chat log in one go.
-        foreach (var (tab, pendingMessages) in pendingTabs)
-            tab.Messages.AddSortPrune(pendingMessages, MessageDisplayLimit);
-
-        if (!messages.DidError) return;
-
-        WrapperUtil.AddNotification(Language.LoadMessages_Error, NotificationType.Error);
-
-        // Mark the failed messages as deleted so we don't try to load them
-        // again.
-        var failedIds = messages.FailedMessageIds();
-        Plugin.Log.Info($"Marking {failedIds.Count} messages as deleted due to parse failures");
-        foreach (var msgId in messages.FailedMessageIds())
+        var tabsToLoad = new HashSet<Tab> { Plugin.CurrentTab };
+        foreach (var tab in Plugin.Config.Tabs)
         {
-            Plugin.Log.Debug($"Marking message '{msgId}' as deleted due to parse failure");
-            Store.DeleteMessage(msgId);
+            if (tab.PopOut)
+                tabsToLoad.Add(tab);
         }
+
+        foreach (var tab in tabsToLoad)
+            LoadInitialTabMessages(tab);
     }
 
     public void FilterAllTabsAsync()
@@ -209,6 +193,134 @@ public class MessageManager : IAsyncDisposable
 
             Plugin.Log.Debug($"FilterAllTabs took {stopwatch.ElapsedMilliseconds}ms");
         });
+    }
+
+    public void EnsureTabLoadedAsync(Tab tab)
+    {
+        if (tab.InitialLoadDone || tab.IsLoadingHistory || CurrentContentId == 0)
+            return;
+
+        tab.IsLoadingHistory = true;
+        Task.Run(() =>
+        {
+            try
+            {
+                LoadInitialTabMessages(tab);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.Error(ex, $"Error loading initial messages for tab '{tab.Name}'");
+                tab.IsLoadingHistory = false;
+            }
+        });
+    }
+
+    public void LoadOlderMessagesAsync(Tab tab, Guid? anchorMessageId = null, float anchorOffsetFromTop = 0f)
+    {
+        if (tab.IsLoadingHistory || !tab.HasOlderHistory || CurrentContentId == 0)
+            return;
+
+        tab.IsLoadingHistory = true;
+        Task.Run(() =>
+        {
+            try
+            {
+                DateTimeOffset? since = Plugin.Config.FilterIncludePreviousSessions ? null : Plugin.GameStarted;
+                tab.Messages.GetOldestInfo(out var oldestDate, out var boundaryIds);
+
+                var pageSize = Math.Clamp(Plugin.Config.HistoryPageSize, 25, 2000);
+                var activeLimit = Math.Max(1, Plugin.Config.InitialMessagesPerTab);
+                var maxCap = Math.Max(Plugin.Config.MaxLinesToRender, activeLimit);
+
+                var loaded = Store.GetMessagesForTab(
+                    tab,
+                    CurrentContentId,
+                    since,
+                    oldestDate,
+                    pageSize,
+                    boundaryIds,
+                    out var hasMore,
+                    out var failedIds);
+
+                if (loaded.Count > 0)
+                {
+                    tab.AnchorMessageId = anchorMessageId;
+                    tab.AnchorOffsetFromTop = anchorOffsetFromTop;
+                    tab.Messages.AddSortPrune(loaded, maxCap);
+                    tab.HistoryExpanded = tab.Messages.Count > activeLimit;
+                }
+
+                tab.HasOlderHistory = hasMore && tab.Messages.Count < maxCap;
+                HandleFailedIds(failedIds);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.Error(ex, $"Error loading older messages for tab '{tab.Name}'");
+            }
+            finally
+            {
+                tab.IsLoadingHistory = false;
+            }
+        });
+    }
+
+    private void LoadInitialTabMessages(Tab tab)
+    {
+        tab.IsLoadingHistory = true;
+        try
+        {
+            var activeLimit = Math.Max(1, Plugin.Config.InitialMessagesPerTab);
+            if (CurrentContentId == 0)
+            {
+                tab.InitialLoadDone = false;
+                return;
+            }
+
+            if (tab.Messages.Count >= activeLimit)
+            {
+                tab.InitialLoadDone = true;
+                tab.HasOlderHistory = true;
+                return;
+            }
+
+            DateTimeOffset? since = Plugin.Config.FilterIncludePreviousSessions ? null : Plugin.GameStarted;
+            var existingIds = tab.Messages.GetIdSnapshot();
+            var loaded = Store.GetMessagesForTab(
+                tab,
+                CurrentContentId,
+                since,
+                null,
+                activeLimit,
+                existingIds,
+                out var hasMore,
+                out var failedIds);
+
+            var pruned = false;
+            if (loaded.Count > 0)
+                pruned = tab.Messages.AddSortPrune(loaded, activeLimit);
+
+            tab.HasOlderHistory = hasMore || pruned;
+            tab.InitialLoadDone = true;
+            HandleFailedIds(failedIds);
+        }
+        finally
+        {
+            tab.IsLoadingHistory = false;
+        }
+    }
+
+    private void HandleFailedIds(List<Guid> failedIds)
+    {
+        if (failedIds.Count == 0)
+            return;
+
+        WrapperUtil.AddNotification(Language.LoadMessages_Error, NotificationType.Error);
+        Plugin.Log.Info($"Marking {failedIds.Count} messages as deleted due to parse failures");
+        foreach (var msgId in failedIds)
+        {
+            Plugin.Log.Debug($"Marking message '{msgId}' as deleted due to parse failure");
+            Store.DeleteMessage(msgId);
+        }
     }
 
     public (SeString? Sender, SeString? Message) LastMessage = (null, null);
@@ -283,7 +395,7 @@ public class MessageManager : IAsyncDisposable
 
         var currentTabId = Plugin.CurrentTab.Identifier;
         var currentMatches = Plugin.CurrentTab.Matches(message);
-        foreach (var tab in Plugin.Config.Tabs)
+        foreach (var tab in Plugin.AllTabs)
         {
             var unread = !(tab.UnreadMode == UnreadMode.Unseen && Plugin.CurrentTab != tab && currentMatches);
 

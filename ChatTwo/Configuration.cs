@@ -67,7 +67,7 @@ public class Configuration : IPluginConfiguration
     public bool MoreCompactPretty;
     public bool HideSameTimestamps;
     public bool ShowNoviceNetwork;
-    public bool SidebarTabView;
+    public bool SidebarTabView = true;
     public bool PrintChangelog = true;
     public bool OnlyPreviewIf;
     public int PreviewMinimum = 1;
@@ -89,6 +89,11 @@ public class Configuration : IPluginConfiguration
     public bool PlaySounds = true;
     public bool KeepInputFocus = true;
     public int MaxLinesToRender = 10_000; // 1-10000
+    public int InitialMessagesPerTab = 150;
+    public int HistoryPageSize = 200;
+    public bool AutoCollapseHistory = true;
+    public bool ShowCwlsSidebarGroup = true;
+    public bool HideEmptyCwlsSlots = true;
     public bool Use24HourClock;
 
     public bool ShowEmotes = true;
@@ -184,6 +189,11 @@ public class Configuration : IPluginConfiguration
         PlaySounds = other.PlaySounds;
         KeepInputFocus = other.KeepInputFocus;
         MaxLinesToRender = other.MaxLinesToRender;
+        InitialMessagesPerTab = other.InitialMessagesPerTab;
+        HistoryPageSize = other.HistoryPageSize;
+        AutoCollapseHistory = other.AutoCollapseHistory;
+        ShowCwlsSidebarGroup = other.ShowCwlsSidebarGroup;
+        HideEmptyCwlsSlots = other.HideEmptyCwlsSlots;
         Use24HourClock = other.Use24HourClock;
         ShowEmotes = other.ShowEmotes;
         BlockedEmotes = other.BlockedEmotes;
@@ -282,6 +292,15 @@ public class Tab
 
     [NonSerialized] public Guid Identifier = Guid.NewGuid();
 
+    // Lazy-loading & history paging state (runtime only)
+    [NonSerialized] public bool InitialLoadDone;
+    [NonSerialized] public bool IsLoadingHistory;
+    [NonSerialized] public bool HasOlderHistory = true;
+    [NonSerialized] public bool HistoryExpanded;
+    [NonSerialized] public Guid? AnchorMessageId;
+    [NonSerialized] public float AnchorOffsetFromTop;
+    [NonSerialized] public long BottomPinnedSince;
+
     public bool Matches(Message message)
     {
         if (Channel == InputChannel.Tell && TellTarget.IsSet())
@@ -310,7 +329,14 @@ public class Tab
 
     public void AddMessage(Message message, bool unread = true)
     {
-        Messages.AddPrune(message, MessageManager.MessageDisplayLimit);
+        var activeLimit = Math.Max(1, Plugin.Config.InitialMessagesPerTab);
+        var maxLimit = HistoryExpanded
+            ? Math.Max(Plugin.Config.MaxLinesToRender, activeLimit)
+            : activeLimit;
+
+        if (Messages.AddPrune(message, maxLimit))
+            HasOlderHistory = true;
+
         if (!unread)
             return;
 
@@ -320,7 +346,33 @@ public class Tab
     }
 
     public void Clear()
-        => Messages.Clear();
+    {
+        Messages.Clear();
+        HistoryExpanded = false;
+        AnchorMessageId = null;
+        BottomPinnedSince = 0;
+    }
+
+    public void ResetHistoryState()
+    {
+        Messages.Clear();
+        InitialLoadDone = false;
+        IsLoadingHistory = false;
+        HasOlderHistory = true;
+        HistoryExpanded = false;
+        AnchorMessageId = null;
+        BottomPinnedSince = 0;
+    }
+
+    public void TrimToActiveWindow()
+    {
+        var keep = Math.Max(1, Plugin.Config.InitialMessagesPerTab);
+        if (Messages.TrimToLatest(keep))
+            HasOlderHistory = true;
+        HistoryExpanded = false;
+        AnchorMessageId = null;
+        BottomPinnedSince = 0;
+    }
 
     public Tab Clone()
     {
@@ -381,13 +433,29 @@ public class Tab
             TrackedMessageIds = new HashSet<Guid>(initialCapacity);
         }
 
-        public void AddPrune(Message message, int max)
+        public int Count
+        {
+            get
+            {
+                LockSlim.Wait(-1);
+                try
+                {
+                    return Messages.Count;
+                }
+                finally
+                {
+                    LockSlim.Release();
+                }
+            }
+        }
+
+        public bool AddPrune(Message message, int max)
         {
             LockSlim.Wait(-1);
             try
             {
                 AddLocked(message);
-                PruneMaxLocked(max);
+                return PruneMaxLocked(max);
             }
             finally
             {
@@ -395,7 +463,7 @@ public class Tab
             }
         }
 
-        public void AddSortPrune(IEnumerable<Message> messages, int max)
+        public bool AddSortPrune(IEnumerable<Message> messages, int max)
         {
             LockSlim.Wait(-1);
             try
@@ -404,7 +472,62 @@ public class Tab
                     AddLocked(message);
 
                 SortLocked();
-                PruneMaxLocked(max);
+                return PruneMaxLocked(max);
+            }
+            finally
+            {
+                LockSlim.Release();
+            }
+        }
+
+        public bool TrimToLatest(int max)
+        {
+            LockSlim.Wait(-1);
+            try
+            {
+                return PruneMaxLocked(max);
+            }
+            finally
+            {
+                LockSlim.Release();
+            }
+        }
+
+        public void GetOldestInfo(out DateTimeOffset? oldestDate, out HashSet<Guid> boundaryIds)
+        {
+            LockSlim.Wait(-1);
+            try
+            {
+                if (Messages.Count == 0)
+                {
+                    oldestDate = null;
+                    boundaryIds = [];
+                    return;
+                }
+
+                var oldest = Messages[0].Date;
+                oldestDate = oldest;
+                boundaryIds = [];
+                var oldestMs = oldest.ToUnixTimeMilliseconds();
+                for (var i = 0; i < Messages.Count; i++)
+                {
+                    if (Messages[i].Date.ToUnixTimeMilliseconds() != oldestMs)
+                        break;
+                    boundaryIds.Add(Messages[i].Id);
+                }
+            }
+            finally
+            {
+                LockSlim.Release();
+            }
+        }
+
+        public HashSet<Guid> GetIdSnapshot()
+        {
+            LockSlim.Wait(-1);
+            try
+            {
+                return [..TrackedMessageIds];
             }
             finally
             {
@@ -440,13 +563,17 @@ public class Tab
             Messages.Sort((a, b) => a.Date.CompareTo(b.Date));
         }
 
-        private void PruneMaxLocked(int max)
+        private bool PruneMaxLocked(int max)
         {
-            while (Messages.Count > max)
-            {
-                TrackedMessageIds.Remove(Messages[0].Id);
-                Messages.RemoveAt(0);
-            }
+            var removeCount = Messages.Count - max;
+            if (removeCount <= 0)
+                return false;
+
+            for (var i = 0; i < removeCount; i++)
+                TrackedMessageIds.Remove(Messages[i].Id);
+
+            Messages.RemoveRange(0, removeCount);
+            return true;
         }
 
         /// <summary>

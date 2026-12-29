@@ -39,8 +39,7 @@ public partial class ChatLog
                 Plugin.ChatGui.Print("- /clearlog2 help: shows this help");
                 break;
             default:
-                if (Plugin.LastTab > -1 && Plugin.LastTab < Plugin.Config.Tabs.Count)
-                    Plugin.Config.Tabs[Plugin.LastTab].Clear();
+                Plugin.CurrentTab.Clear();
                 break;
         }
     }
