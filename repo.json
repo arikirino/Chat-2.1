@@ -1,0 +1,32 @@
+[
+  {
+    "Author": "Infi, Anna, ari",
+    "Name": "Chat 2.1",
+    "InternalName": "ChatTwo",
+    "AssemblyVersion": "1.42.0.0",
+    "Description": "Chat 2 fork with lazy-loaded paged history, O(visible) virtualized rendering, and a CWLS 1-8 sidebar dropdown.",
+    "ApplicableVersion": "any",
+    "RepoUrl": "https://github.com/arikirino/Chat-2.1",
+    "Tags": [
+      "Social",
+      "UI",
+      "Chat",
+      "Replacement"
+    ],
+    "DalamudApiLevel": 15,
+    "LoadRequiredState": 0,
+    "LoadSync": false,
+    "CanUnloadAsync": false,
+    "LoadPriority": 0,
+    "IconUrl": "https://raw.githubusercontent.com/arikirino/Chat-2.1/main/ChatTwo/images/icon.png",
+    "Punchline": "Electric Boogaloo - ♪ A whole new chat, a new fantastic chat window ♪",
+    "AcceptsFeedback": true,
+    "IsHide": false,
+    "IsTestingExclusive": false,
+    "LastUpdate": 1798569250,
+    "DownloadCount": 0,
+    "DownloadLinkInstall": "https://github.com/arikirino/Chat-2.1/releases/download/v1.42.0/latest.zip",
+    "DownloadLinkUpdate": "https://github.com/arikirino/Chat-2.1/releases/download/v1.42.0/latest.zip",
+    "DownloadLinkTesting": "https://github.com/arikirino/Chat-2.1/releases/download/v1.42.0/latest.zip"
+  }
+]

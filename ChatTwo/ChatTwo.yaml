@@ -1,6 +1,7 @@
 name: Chat 2.1
-author: Infi, Anna
+author: Infi, Anna, ari
 punchline: Electric Boogaloo - ♪ A whole new chat, a new fantastic chat window ♪
+icon_url: https://raw.githubusercontent.com/arikirino/Chat-2.1/main/ChatTwo/images/icon.png
 description: |-
   Chat 2 is a complete rewrite of the in-game chat window as a plugin.
   It supports:
@@ -14,7 +15,7 @@ description: |-
   - Unread counts
   - Emotes
   - Screenshot mode (obfuscate names)
-repo_url: https://github.com/Infiziert90/ChatTwo
+repo_url: https://github.com/arikirino/Chat-2.1
 accepts_feedback: true
 tags:
   - Social
