@@ -4,7 +4,7 @@
     "Name": "Chat 2.1",
     "InternalName": "Chat21",
     "AssemblyVersion": "1.42.1.0",
-    "Description": "Chat 2 fork with lazy-loaded paged history, O(visible) virtualized rendering, and a CWLS 1-8 sidebar dropdown.",
+    "Description": "Chat 2 is a complete rewrite of the in-game chat window as a plugin.\nIt supports:\n\n- Unlimited tabs\n- Tabs that always send to a certain channel\n- More flexible filtering\n- RGB channel colouring\n- Completely variable font size\n- Sidebar tabs\n- Unread counts\n- Emotes\n- Screenshot mode (obfuscate names)",
     "ApplicableVersion": "any",
     "RepoUrl": "https://github.com/arikirino/Chat-2.1",
     "Tags": [
@@ -23,7 +23,7 @@
     "AcceptsFeedback": true,
     "IsHide": false,
     "IsTestingExclusive": false,
-    "LastUpdate": 1798569250,
+    "LastUpdate": 1798569759,
     "DownloadCount": 0,
     "DownloadLinkInstall": "https://github.com/arikirino/Chat-2.1/releases/download/v1.42.1/latest.zip",
     "DownloadLinkUpdate": "https://github.com/arikirino/Chat-2.1/releases/download/v1.42.1/latest.zip",
