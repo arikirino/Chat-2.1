@@ -666,12 +666,10 @@ public partial class ChatLog : Window, IChatWindow
     private static void DrawJumpToLatestPill(Tab tab)
     {
         var label = tab.HasNewWhileScrolledUp ? "New messages \u2193" : "Jump to latest \u2193";
-        var scale = ImGuiHelpers.GlobalScale;
-        var padX = 10f * scale;
-        var padY = 4f * scale;
+        var style = ImGui.GetStyle();
         var textSize = ImGui.CalcTextSize(label);
-        var btnSize = new Vector2(textSize.X + padX * 2f, textSize.Y + padY * 2f);
-        var margin = 10f * scale;
+        var btnSize = new Vector2(textSize.X + style.FramePadding.X * 2f, textSize.Y + style.FramePadding.Y * 2f);
+        var margin = 8f * ImGuiHelpers.GlobalScale;
 
         var scrollY = ImGui.GetScrollY();
         var viewW = ImGui.GetWindowContentRegionMax().X;
@@ -682,19 +680,12 @@ public partial class ChatLog : Window, IChatWindow
             Math.Max(margin, viewW - btnSize.X - margin),
             Math.Max(0f, scrollY + viewH - btnSize.Y - margin)));
 
-        using (ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, btnSize.Y * 0.5f))
-        using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(padX, padY)))
-        using (ImRaii.PushColor(ImGuiCol.Button, new Vector4(0.16f, 0.14f, 0.24f, 0.92f)))
-        using (ImRaii.PushColor(ImGuiCol.ButtonHovered, new Vector4(0.24f, 0.20f, 0.36f, 0.98f)))
-        using (ImRaii.PushColor(ImGuiCol.ButtonActive, new Vector4(0.30f, 0.25f, 0.45f, 1.0f)))
+        if (ImGui.Button($"{label}##jump-to-latest"))
         {
-            if (ImGui.Button($"{label}##jump-to-latest"))
-            {
-                if (Plugin.Config.AutoCollapseHistory && tab.HistoryExpanded)
-                    tab.TrimToActiveWindow();
-                tab.HasNewWhileScrolledUp = false;
-                ImGui.SetScrollY(ImGui.GetScrollMaxY());
-            }
+            if (Plugin.Config.AutoCollapseHistory && tab.HistoryExpanded)
+                tab.TrimToActiveWindow();
+            tab.HasNewWhileScrolledUp = false;
+            ImGui.SetScrollY(ImGui.GetScrollMaxY());
         }
 
         ImGui.SetCursorPos(savedCursor);
