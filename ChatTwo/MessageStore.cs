@@ -120,6 +120,7 @@ public class MessageStore : IDisposable
     private Plugin Plugin;
     private string DbPath { get; }
 
+    private readonly object WriteLock = new();
     private SqliteConnection Connection { get; set; }
 
     public static readonly MessagePackSerializerOptions MsgPackOptions = MessagePackSerializerOptions.Standard
@@ -373,11 +374,20 @@ public class MessageStore : IDisposable
 
     public void ClearMessages()
     {
-        Connection.Execute("DELETE FROM messages;");
-        PerformMaintenance();
+        lock (WriteLock)
+        {
+            Connection.Execute("DELETE FROM messages;");
+            PerformMaintenanceLocked();
+        }
     }
 
     public void PerformMaintenance()
+    {
+        lock (WriteLock)
+            PerformMaintenanceLocked();
+    }
+
+    private void PerformMaintenanceLocked()
     {
         Connection.Execute(@"
             VACUUM;
@@ -392,7 +402,8 @@ public class MessageStore : IDisposable
 
     public int MessageCount()
     {
-        using var cmd = Connection.CreateCommand();
+        using var conn = OpenReadConnection();
+        using var cmd = conn.CreateCommand();
         cmd.CommandText = "SELECT COUNT(*) FROM messages;";
         return Convert.ToInt32(cmd.ExecuteScalar());
     }
@@ -432,30 +443,33 @@ public class MessageStore : IDisposable
                 srcConn.BackupDatabase(tmpConn);
             }
 
-            using var attachCmd = Connection.CreateCommand();
-            attachCmd.CommandText = "ATTACH DATABASE $Path AS import_src;";
-            attachCmd.Parameters.AddWithValue("$Path", tempCopy);
-            attachCmd.ExecuteNonQuery();
+            lock (WriteLock)
+            {
+                using var attachCmd = Connection.CreateCommand();
+                attachCmd.CommandText = "ATTACH DATABASE $Path AS import_src;";
+                attachCmd.Parameters.AddWithValue("$Path", tempCopy);
+                attachCmd.ExecuteNonQuery();
 
-            try
-            {
-                using var insertCmd = Connection.CreateCommand();
-                insertCmd.CommandTimeout = 120;
-                insertCmd.CommandText = @"
-                    INSERT OR IGNORE INTO main.messages (
-                        Id, Receiver, ContentId, Date, ChatType, SourceKind, TargetKind,
-                        Sender, Content, SenderSource, ContentSource, ExtraChatChannel, Deleted
-                    )
-                    SELECT
-                        Id, Receiver, ContentId, Date, ChatType, SourceKind, TargetKind,
-                        Sender, Content, SenderSource, ContentSource, ExtraChatChannel, Deleted
-                    FROM import_src.messages;
-                ";
-                return insertCmd.ExecuteNonQuery();
-            }
-            finally
-            {
-                Connection.Execute("DETACH DATABASE import_src;");
+                try
+                {
+                    using var insertCmd = Connection.CreateCommand();
+                    insertCmd.CommandTimeout = 120;
+                    insertCmd.CommandText = @"
+                        INSERT OR IGNORE INTO main.messages (
+                            Id, Receiver, ContentId, Date, ChatType, SourceKind, TargetKind,
+                            Sender, Content, SenderSource, ContentSource, ExtraChatChannel, Deleted
+                        )
+                        SELECT
+                            Id, Receiver, ContentId, Date, ChatType, SourceKind, TargetKind,
+                            Sender, Content, SenderSource, ContentSource, ExtraChatChannel, Deleted
+                        FROM import_src.messages;
+                    ";
+                    return insertCmd.ExecuteNonQuery();
+                }
+                finally
+                {
+                    Connection.Execute("DETACH DATABASE import_src;");
+                }
             }
         }
         finally
@@ -474,66 +488,69 @@ public class MessageStore : IDisposable
 
     public void UpsertMessage(Message message)
     {
-        using var cmd = Connection.CreateCommand();
-        cmd.CommandText = @"
-            INSERT INTO messages (
-                Id,
-                Receiver,
-                ContentId,
-                Date,
-                ChatType,
-                SourceKind,
-                TargetKind,
-                Sender,
-                Content,
-                SenderSource,
-                ContentSource,
-                ExtraChatChannel,
-                Deleted
-            ) VALUES (
-                $Id,
-                $Receiver,
-                $ContentId,
-                $Date,
-                $ChatType,
-                $SourceKind,
-                $TargetKind,
-                $Sender,
-                $Content,
-                $SenderSource,
-                $ContentSource,
-                $ExtraChatChannel,
-                false
-            )
-            ON CONFLICT (id) DO UPDATE SET
-                Receiver = excluded.Receiver,
-                ContentId = excluded.ContentId,
-                Date = excluded.Date,
-                ChatType = excluded.ChatType,
-                SourceKind = excluded.SourceKind,
-                TargetKind = excluded.TargetKind,
-                Sender = excluded.Sender,
-                Content = excluded.Content,
-                SenderSource = excluded.SenderSource,
-                ContentSource = excluded.ContentSource,
-                ExtraChatChannel = excluded.ExtraChatChannel,
-                Deleted = false;
-        ";
+        lock (WriteLock)
+        {
+            using var cmd = Connection.CreateCommand();
+            cmd.CommandText = @"
+                INSERT INTO messages (
+                    Id,
+                    Receiver,
+                    ContentId,
+                    Date,
+                    ChatType,
+                    SourceKind,
+                    TargetKind,
+                    Sender,
+                    Content,
+                    SenderSource,
+                    ContentSource,
+                    ExtraChatChannel,
+                    Deleted
+                ) VALUES (
+                    $Id,
+                    $Receiver,
+                    $ContentId,
+                    $Date,
+                    $ChatType,
+                    $SourceKind,
+                    $TargetKind,
+                    $Sender,
+                    $Content,
+                    $SenderSource,
+                    $ContentSource,
+                    $ExtraChatChannel,
+                    false
+                )
+                ON CONFLICT (id) DO UPDATE SET
+                    Receiver = excluded.Receiver,
+                    ContentId = excluded.ContentId,
+                    Date = excluded.Date,
+                    ChatType = excluded.ChatType,
+                    SourceKind = excluded.SourceKind,
+                    TargetKind = excluded.TargetKind,
+                    Sender = excluded.Sender,
+                    Content = excluded.Content,
+                    SenderSource = excluded.SenderSource,
+                    ContentSource = excluded.ContentSource,
+                    ExtraChatChannel = excluded.ExtraChatChannel,
+                    Deleted = false;
+            ";
 
-        cmd.Parameters.AddWithValue("$Id", message.Id);
-        cmd.Parameters.AddWithValue("$Receiver", message.Receiver);
-        cmd.Parameters.AddWithValue("$ContentId", message.ContentId);
-        cmd.Parameters.AddWithValue("$Date", message.Date.ToUnixTimeMilliseconds());
-        cmd.Parameters.AddWithValue("$ChatType", message.Code.Type);
-        cmd.Parameters.AddWithValue("$SourceKind", message.Code.Source);
-        cmd.Parameters.AddWithValue("$TargetKind", message.Code.Target);
-        cmd.Parameters.AddWithValue("$Sender", MessagePackSerializer.Serialize(message.Sender, MsgPackOptions));
-        cmd.Parameters.AddWithValue("$Content", MessagePackSerializer.Serialize(message.Content, MsgPackOptions));
-        cmd.Parameters.AddWithValue("$SenderSource", MessagePackSerializer.Serialize(message.SenderSource, MsgPackOptions));
-        cmd.Parameters.AddWithValue("$ContentSource", MessagePackSerializer.Serialize(message.ContentSource, MsgPackOptions));
-        cmd.Parameters.AddWithValue("$ExtraChatChannel", message.ExtraChatChannel);
+            cmd.Parameters.AddWithValue("$Id", message.Id);
+            cmd.Parameters.AddWithValue("$Receiver", message.Receiver);
+            cmd.Parameters.AddWithValue("$ContentId", message.ContentId);
+            cmd.Parameters.AddWithValue("$Date", message.Date.ToUnixTimeMilliseconds());
+            cmd.Parameters.AddWithValue("$ChatType", message.Code.Type);
+            cmd.Parameters.AddWithValue("$SourceKind", message.Code.Source);
+            cmd.Parameters.AddWithValue("$TargetKind", message.Code.Target);
+            cmd.Parameters.AddWithValue("$Sender", MessagePackSerializer.Serialize(message.Sender, MsgPackOptions));
+            cmd.Parameters.AddWithValue("$Content", MessagePackSerializer.Serialize(message.Content, MsgPackOptions));
+            cmd.Parameters.AddWithValue("$SenderSource", MessagePackSerializer.Serialize(message.SenderSource, MsgPackOptions));
+            cmd.Parameters.AddWithValue("$ContentSource", MessagePackSerializer.Serialize(message.ContentSource, MsgPackOptions));
+            cmd.Parameters.AddWithValue("$ExtraChatChannel", message.ExtraChatChannel);
 
-        cmd.ExecuteNonQuery();
+            cmd.ExecuteNonQuery();
+        }
     }
 
     /// <summary>
@@ -552,7 +569,8 @@ public class MessageStore : IDisposable
 
         var whereClause = "WHERE " + string.Join(" AND ", whereClauses);
 
-        var cmd = Connection.CreateCommand();
+        var conn = OpenReadConnection();
+        var cmd = conn.CreateCommand();
         // Select last N messages by date DESC, but reverse the order to get
         // them in ascending order.
         cmd.CommandText = @"
@@ -587,7 +605,7 @@ public class MessageStore : IDisposable
 
         cmd.Parameters.AddWithValue("$Count", count);
 
-        return new MessageEnumerator(cmd.ExecuteReader());
+        return new MessageEnumerator(cmd.ExecuteReader(), conn);
     }
 
     /// <summary>
@@ -757,10 +775,13 @@ public class MessageStore : IDisposable
     /// </summary>
     public void DeleteMessage(Guid id)
     {
-        using var cmd = Connection.CreateCommand();
-        cmd.CommandText = "UPDATE messages SET Deleted = true WHERE Id = $Id;";
-        cmd.Parameters.AddWithValue("$Id", id);
-        cmd.ExecuteNonQuery();
+        lock (WriteLock)
+        {
+            using var cmd = Connection.CreateCommand();
+            cmd.CommandText = "UPDATE messages SET Deleted = true WHERE Id = $Id;";
+            cmd.Parameters.AddWithValue("$Id", id);
+            cmd.ExecuteNonQuery();
+        }
     }
 
     public long CountDateRange(DateTime after, DateTime before, IEnumerable<byte> channels, ulong? receiver = null)
@@ -774,7 +795,8 @@ public class MessageStore : IDisposable
 
         var whereClause = "WHERE " + string.Join(" AND ", whereClauses);
 
-        using var cmd = Connection.CreateCommand();
+        using var conn = OpenReadConnection();
+        using var cmd = conn.CreateCommand();
         // Select last N messages by date DESC, but reverse the order to get
         // them in ascending order.
         cmd.CommandText = @"
@@ -803,7 +825,8 @@ public class MessageStore : IDisposable
 
         var whereClause = $"WHERE {string.Join(" AND ", whereClauses)}";
 
-        var cmd = Connection.CreateCommand();
+        var conn = OpenReadConnection();
+        var cmd = conn.CreateCommand();
         // Select last N messages by date DESC, but reverse the order to get
         // them in ascending order.
         cmd.CommandText = @"
@@ -830,7 +853,7 @@ public class MessageStore : IDisposable
         cmd.Parameters.AddWithValue("$After", ((DateTimeOffset) after).ToUnixTimeMilliseconds());
         cmd.Parameters.AddWithValue("$Before", ((DateTimeOffset) before).ToUnixTimeMilliseconds());
 
-        return new MessageEnumerator(cmd.ExecuteReader());
+        return new MessageEnumerator(cmd.ExecuteReader(), conn);
     }
 
     public MessageEnumerator GetPagedDateRange(DateTime after, DateTime before, IEnumerable<byte> channels, ulong? receiver = null, int page = 0)
@@ -844,7 +867,8 @@ public class MessageStore : IDisposable
 
         var whereClause = $"WHERE {string.Join(" AND ", whereClauses)}";
 
-        var cmd = Connection.CreateCommand();
+        var conn = OpenReadConnection();
+        var cmd = conn.CreateCommand();
         // Select last N messages by date DESC, but reverse the order to get
         // them in ascending order.
         cmd.CommandText = @"
@@ -876,11 +900,11 @@ public class MessageStore : IDisposable
         cmd.Parameters.AddWithValue("$Offset", DbViewer.RowPerPage * page);
         cmd.Parameters.AddWithValue("$OffsetCount", DbViewer.RowPerPage);
 
-        return new MessageEnumerator(cmd.ExecuteReader());
+        return new MessageEnumerator(cmd.ExecuteReader(), conn);
     }
 }
 
-public class MessageEnumerator(DbDataReader reader) : IEnumerable<Message>, IDisposable, IAsyncDisposable
+public class MessageEnumerator(DbDataReader reader, SqliteConnection? ownedConnection = null) : IEnumerable<Message>, IDisposable, IAsyncDisposable
 {
     private const int MaxErrorLogs = 10;
 
@@ -942,9 +966,12 @@ public class MessageEnumerator(DbDataReader reader) : IEnumerable<Message>, IDis
     public void Dispose()
     {
         reader.Dispose();
+        ownedConnection?.Dispose();
     }
     public async ValueTask DisposeAsync()
     {
         await reader.DisposeAsync();
+        if (ownedConnection != null)
+            await ownedConnection.DisposeAsync();
     }
 }

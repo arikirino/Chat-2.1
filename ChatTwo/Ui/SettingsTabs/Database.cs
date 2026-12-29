@@ -30,6 +30,7 @@ public sealed class Database : ISettingsTab
     private long DatabaseSize;
     private long DatabaseLogSize;
     private int DatabaseMessageCount;
+    private int RefreshingStats;
 
     public void Draw(bool changed)
     {
@@ -86,14 +87,29 @@ public sealed class Database : ISettingsTab
         ImGui.TextUnformatted(Language.Options_Database_Metadata_Heading);
         using (ImRaii.PushIndent(ImGui.GetStyle().IndentSpacing, false))
         {
-            // Refresh the database size and message count every 5 seconds to avoid
-            // constant stat calls and spamming the database.
-            if (DatabaseLastRefreshTicks + 5 * 1000 < Environment.TickCount64)
+            // Refresh the database size and message count asynchronously every 5 seconds
+            // so SELECT COUNT(*) never blocks the game UI thread.
+            if (DatabaseLastRefreshTicks + 5 * 1000 < Environment.TickCount64
+                && Interlocked.CompareExchange(ref RefreshingStats, 1, 0) == 0)
             {
-                DatabaseSize = Plugin.MessageManager.Store.DatabaseSize();
-                DatabaseLogSize = Plugin.MessageManager.Store.DatabaseLogSize();
-                DatabaseMessageCount = Plugin.MessageManager.Store.MessageCount();
                 DatabaseLastRefreshTicks = Environment.TickCount64;
+                Task.Run(() =>
+                {
+                    try
+                    {
+                        DatabaseSize = Plugin.MessageManager.Store.DatabaseSize();
+                        DatabaseLogSize = Plugin.MessageManager.Store.DatabaseLogSize();
+                        DatabaseMessageCount = Plugin.MessageManager.Store.MessageCount();
+                    }
+                    catch (Exception ex)
+                    {
+                        Plugin.Log.Debug(ex, "Failed to refresh database stats");
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref RefreshingStats, 0);
+                    }
+                });
             }
 
             // Copy the directory path instead of the file path so people can

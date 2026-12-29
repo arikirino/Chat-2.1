@@ -93,10 +93,14 @@ public class Configuration : IPluginConfiguration
     public int InitialMessagesPerTab = 150;
     public int HistoryPageSize = 200;
     public bool AutoCollapseHistory = true;
+    public bool AutoLoadHistoryOnScroll = true;
+    public bool ShowDateDividers = true;
     public bool ShowCwlsSidebarGroup = true;
     public bool HideEmptyCwlsSlots = true;
     public bool HighlightUnreadCwls = true;
     public Vector4 CwlsUnreadHighlightColor = new(0.71f, 0.61f, 1.0f, 1.0f);
+    public bool ShowLsSidebarGroup;
+    public bool HideEmptyLsSlots = true;
     public bool Use24HourClock;
 
     public bool ShowEmotes = true;
@@ -196,10 +200,14 @@ public class Configuration : IPluginConfiguration
         InitialMessagesPerTab = other.InitialMessagesPerTab;
         HistoryPageSize = other.HistoryPageSize;
         AutoCollapseHistory = other.AutoCollapseHistory;
+        AutoLoadHistoryOnScroll = other.AutoLoadHistoryOnScroll;
+        ShowDateDividers = other.ShowDateDividers;
         ShowCwlsSidebarGroup = other.ShowCwlsSidebarGroup;
         HideEmptyCwlsSlots = other.HideEmptyCwlsSlots;
         HighlightUnreadCwls = other.HighlightUnreadCwls;
         CwlsUnreadHighlightColor = other.CwlsUnreadHighlightColor;
+        ShowLsSidebarGroup = other.ShowLsSidebarGroup;
+        HideEmptyLsSlots = other.HideEmptyLsSlots;
         Use24HourClock = other.Use24HourClock;
         ShowEmotes = other.ShowEmotes;
         BlockedEmotes = other.BlockedEmotes;
@@ -307,6 +315,9 @@ public class Tab
     [NonSerialized] public Guid? AnchorMessageId;
     [NonSerialized] public float AnchorOffsetFromTop;
     [NonSerialized] public long BottomPinnedSince;
+    [NonSerialized] public long LastAutoLoadTime;
+    [NonSerialized] public bool HasNewWhileScrolledUp;
+    [NonSerialized] public Dictionary<Guid, float> MessageHeights = new();
 
     public bool Matches(Message message)
     {
@@ -344,6 +355,8 @@ public class Tab
         if (Messages.AddPrune(message, maxLimit))
             HasOlderHistory = true;
 
+        HasNewWhileScrolledUp = true;
+
         if (!unread)
             return;
 
@@ -355,30 +368,39 @@ public class Tab
     public void Clear()
     {
         Messages.Clear();
+        MessageHeights.Clear();
         HistoryExpanded = false;
         AnchorMessageId = null;
         BottomPinnedSince = 0;
+        HasNewWhileScrolledUp = false;
     }
 
     public void ResetHistoryState()
     {
         Messages.Clear();
+        MessageHeights.Clear();
         InitialLoadDone = false;
         IsLoadingHistory = false;
         HasOlderHistory = true;
         HistoryExpanded = false;
         AnchorMessageId = null;
         BottomPinnedSince = 0;
+        LastAutoLoadTime = 0;
+        HasNewWhileScrolledUp = false;
     }
 
     public void TrimToActiveWindow()
     {
         var keep = Math.Max(1, Plugin.Config.InitialMessagesPerTab);
         if (Messages.TrimToLatest(keep))
+        {
             HasOlderHistory = true;
+            MessageHeights.Clear();
+        }
         HistoryExpanded = false;
         AnchorMessageId = null;
         BottomPinnedSince = 0;
+        HasNewWhileScrolledUp = false;
     }
 
     public Tab Clone()

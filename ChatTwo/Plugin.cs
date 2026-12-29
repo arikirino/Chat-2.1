@@ -78,8 +78,11 @@ public sealed class Plugin : IDalamudPlugin
     public int? WantedTab { get; set; }
     public int? ActiveCwlsTab { get; set; }
     public int? WantedCwlsTab { get; set; }
+    public int? ActiveLsTab { get; set; }
+    public int? WantedLsTab { get; set; }
     public Tab[] CwlsTabs { get; }
-    public IEnumerable<Tab> AllTabs => Config.Tabs.Concat(CwlsTabs);
+    public Tab[] LsTabs { get; }
+    public IEnumerable<Tab> AllTabs => Config.Tabs.Concat(CwlsTabs).Concat(LsTabs);
 
     public Tab CurrentTab
     {
@@ -87,6 +90,9 @@ public sealed class Plugin : IDalamudPlugin
         {
             if (ActiveCwlsTab is >= 0 and < 8)
                 return CwlsTabs[ActiveCwlsTab.Value];
+
+            if (ActiveLsTab is >= 0 and < 8)
+                return LsTabs[ActiveLsTab.Value];
 
             var i = LastTab;
             return i > -1 && i < Config.Tabs.Count ? Config.Tabs[i] : new Tab();
@@ -125,6 +131,26 @@ public sealed class Plugin : IDalamudPlugin
         return tabs;
     }
 
+    private static Tab[] CreateLsTabs()
+    {
+        var tabs = new Tab[8];
+        for (var i = 0; i < 8; i++)
+        {
+            tabs[i] = new Tab
+            {
+                Name = $"LS {i + 1}",
+                SelectedChannels = new Dictionary<Code.ChatType, (Code.ChatSource, Code.ChatSource)>
+                {
+                    [(Code.ChatType)((int)Code.ChatType.Linkshell1 + i)] = (Code.ChatSourceExt.All, Code.ChatSourceExt.All),
+                },
+                Channel = Code.InputChannel.Linkshell1 + (uint)i,
+                UnreadMode = UnreadMode.All,
+            };
+        }
+
+        return tabs;
+    }
+
     public Plugin()
     {
         try
@@ -141,6 +167,7 @@ public sealed class Plugin : IDalamudPlugin
                 Config.Tabs.Add(TabsUtil.VanillaGeneral);
 
             CwlsTabs = CreateCwlsTabs();
+            LsTabs = CreateLsTabs();
 
             LanguageChanged(Interface.UiLanguage);
             ImGuiUtil.Initialize(this);

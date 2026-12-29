@@ -38,12 +38,19 @@ public sealed class ChatLogConfig : ISettingsTab
                 {
                     using var indent2 = ImRaii.PushIndent();
                     ImGuiUtil.OptionCheckbox(ref Mutable.HideEmptyCwlsSlots, "Hide empty CWLS slots");
-                    ImGuiUtil.OptionCheckbox(ref Mutable.HighlightUnreadCwls, "Highlight unread CWLS");
+                    ImGuiUtil.OptionCheckbox(ref Mutable.HighlightUnreadCwls, "Highlight unread CWLS / LS");
                     if (Mutable.HighlightUnreadCwls)
                     {
                         ImGui.SameLine();
                         ImGui.ColorEdit4("##cwls-unread-color", ref Mutable.CwlsUnreadHighlightColor, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.AlphaBar);
                     }
+                }
+
+                ImGuiUtil.OptionCheckbox(ref Mutable.ShowLsSidebarGroup, "Show LS 1–8 dropdown in sidebar");
+                if (Mutable.ShowLsSidebarGroup)
+                {
+                    using var indent2 = ImRaii.PushIndent();
+                    ImGuiUtil.OptionCheckbox(ref Mutable.HideEmptyLsSlots, "Hide empty LS slots");
                 }
             }
             ImGui.Spacing();
@@ -74,7 +81,13 @@ public sealed class ChatLogConfig : ISettingsTab
                 Mutable.HistoryPageSize = Math.Clamp(Mutable.HistoryPageSize, 25, 2000);
             ImGui.Spacing();
 
+            ImGuiUtil.OptionCheckbox(ref Mutable.AutoLoadHistoryOnScroll, "Auto-load older messages on scroll", "Automatically fetches the next page of history when you scroll to the top.");
+            ImGui.Spacing();
+
             ImGuiUtil.OptionCheckbox(ref Mutable.AutoCollapseHistory, "Auto-collapse older messages", "Trims loaded history back to the initial count when you return to the bottom or switch tabs. Nothing is deleted from the database.");
+            ImGui.Spacing();
+
+            ImGuiUtil.OptionCheckbox(ref Mutable.ShowDateDividers, "Show date dividers", "Shows Today / Yesterday / date separators between days in the chat log.");
             ImGui.Spacing();
 
             if (ImGuiUtil.InputIntVertical(Language.Options_MaxLinesToShow_Name, Language.Options_MaxLinesToShow_Description, ref Mutable.MaxLinesToRender))

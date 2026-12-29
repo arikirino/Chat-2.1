@@ -224,6 +224,7 @@ public partial class ChatLog : Window, IChatWindow
 
     public void ChangeTab(int index) {
         Plugin.ActiveCwlsTab = null;
+        Plugin.ActiveLsTab = null;
         Plugin.WantedTab = index;
         InputHandler.LastActivityTime = InputHandler.FrameTime;
     }
@@ -612,10 +613,91 @@ public partial class ChatLog : Window, IChatWindow
 
         var jumpToBottom = DrawHistoryHeader(tab);
 
+        bool atBottom;
         if (tab.DisplayTimestamp && Plugin.Config.PrettierTimestamps)
-            DrawLogTableStyle(tab, handler, switchedTab || jumpToBottom);
+            atBottom = DrawLogTableStyle(tab, handler, switchedTab || jumpToBottom);
         else
-            DrawLogNormalStyle(tab, handler, switchedTab || jumpToBottom);
+            atBottom = DrawLogNormalStyle(tab, handler, switchedTab || jumpToBottom);
+
+        if (atBottom)
+            tab.HasNewWhileScrolledUp = false;
+
+        // Auto-load older messages when scrolled to the top
+        if (Plugin.Config.AutoLoadHistoryOnScroll
+            && !switchedTab
+            && !jumpToBottom
+            && !tab.IsLoadingHistory
+            && tab.HasOlderHistory
+            && ImGui.GetScrollMaxY() > 4f
+            && ImGui.GetScrollY() <= 4f
+            && InputHandler.FrameTime - tab.LastAutoLoadTime >= 450)
+        {
+            tab.LastAutoLoadTime = InputHandler.FrameTime;
+            TriggerLoadOlderMessages(tab);
+        }
+
+        // Floating "Jump to latest" pill when scrolled up
+        var lineH = ImGui.GetTextLineHeightWithSpacing();
+        if (!switchedTab
+            && !jumpToBottom
+            && ImGui.GetScrollMaxY() > 20f
+            && ImGui.GetScrollY() < ImGui.GetScrollMaxY() - lineH * 2f)
+        {
+            DrawJumpToLatestPill(tab);
+        }
+    }
+
+    private void TriggerLoadOlderMessages(Tab tab)
+    {
+        Guid? anchorId = null;
+        try
+        {
+            using var msgs = tab.Messages.GetReadOnly(1);
+            if (msgs.Count > 0)
+                anchorId = msgs[0].Id;
+        }
+        catch (ApplicationException)
+        {
+        }
+
+        Plugin.MessageManager.LoadOlderMessagesAsync(tab, anchorId, ImGui.GetFrameHeightWithSpacing());
+    }
+
+    private static void DrawJumpToLatestPill(Tab tab)
+    {
+        var label = tab.HasNewWhileScrolledUp ? "New messages \u2193" : "Jump to latest \u2193";
+        var scale = ImGuiHelpers.GlobalScale;
+        var padX = 10f * scale;
+        var padY = 4f * scale;
+        var textSize = ImGui.CalcTextSize(label);
+        var btnSize = new Vector2(textSize.X + padX * 2f, textSize.Y + padY * 2f);
+        var margin = 10f * scale;
+
+        var scrollY = ImGui.GetScrollY();
+        var viewW = ImGui.GetWindowContentRegionMax().X;
+        var viewH = ImGui.GetWindowHeight();
+
+        var savedCursor = ImGui.GetCursorPos();
+        ImGui.SetCursorPos(new Vector2(
+            Math.Max(margin, viewW - btnSize.X - margin),
+            Math.Max(0f, scrollY + viewH - btnSize.Y - margin)));
+
+        using (ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, btnSize.Y * 0.5f))
+        using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(padX, padY)))
+        using (ImRaii.PushColor(ImGuiCol.Button, new Vector4(0.16f, 0.14f, 0.24f, 0.92f)))
+        using (ImRaii.PushColor(ImGuiCol.ButtonHovered, new Vector4(0.24f, 0.20f, 0.36f, 0.98f)))
+        using (ImRaii.PushColor(ImGuiCol.ButtonActive, new Vector4(0.30f, 0.25f, 0.45f, 1.0f)))
+        {
+            if (ImGui.Button($"{label}##jump-to-latest"))
+            {
+                if (Plugin.Config.AutoCollapseHistory && tab.HistoryExpanded)
+                    tab.TrimToActiveWindow();
+                tab.HasNewWhileScrolledUp = false;
+                ImGui.SetScrollY(ImGui.GetScrollMaxY());
+            }
+        }
+
+        ImGui.SetCursorPos(savedCursor);
     }
 
     private bool DrawHistoryHeader(Tab tab)
@@ -632,20 +714,7 @@ public partial class ChatLog : Window, IChatWindow
         else if (tab.HasOlderHistory)
         {
             if (ImGui.SmallButton($"Load older messages (+{Plugin.Config.HistoryPageSize})"))
-            {
-                Guid? anchorId = null;
-                try
-                {
-                    using var msgs = tab.Messages.GetReadOnly(1);
-                    if (msgs.Count > 0)
-                        anchorId = msgs[0].Id;
-                }
-                catch (ApplicationException)
-                {
-                }
-
-                Plugin.MessageManager.LoadOlderMessagesAsync(tab, anchorId, ImGui.GetFrameHeightWithSpacing());
-            }
+                TriggerLoadOlderMessages(tab);
         }
 
         if (tab.HistoryExpanded)
@@ -664,7 +733,7 @@ public partial class ChatLog : Window, IChatWindow
         return jumpToBottom;
     }
 
-    private void DrawLogNormalStyle(Tab tab, PayloadHandler handler, bool switchedTab)
+    private bool DrawLogNormalStyle(Tab tab, PayloadHandler handler, bool switchedTab)
     {
         bool restoredAnchor;
         using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, Vector2.Zero))
@@ -677,9 +746,10 @@ public partial class ChatLog : Window, IChatWindow
             ImGui.SetScrollHereY(1f);
 
         handler.Draw();
+        return atBottom || switchedTab;
     }
 
-    private void DrawLogTableStyle(Tab tab, PayloadHandler handler, bool switchedTab)
+    private bool DrawLogTableStyle(Tab tab, PayloadHandler handler, bool switchedTab)
     {
         var compact = Plugin.Config.MoreCompactPretty;
         var oldItemSpacing = ImGui.GetStyle().ItemSpacing;
@@ -690,7 +760,7 @@ public partial class ChatLog : Window, IChatWindow
         {
             using var table = ImRaii.Table("timestamp-table", 2, ImGuiTableFlags.PreciseWidths);
             if (!table.Success)
-                return;
+                return true;
 
             ImGui.TableSetupColumn("timestamps", ImGuiTableColumnFlags.WidthFixed);
             ImGui.TableSetupColumn("messages", ImGuiTableColumnFlags.WidthStretch);
@@ -709,6 +779,7 @@ public partial class ChatLog : Window, IChatWindow
                     ImGui.SetScrollHereY(1f);
 
                 handler.Draw();
+                return atBottom || switchedTab;
             }
         }
     }
@@ -750,6 +821,52 @@ public partial class ChatLog : Window, IChatWindow
             ImGui.Dummy(new Vector2(1f, height));
     }
 
+    private static string FormatDateDivider(DateTime localDate)
+    {
+        var today = DateTime.Now.Date;
+        if (localDate == today)
+            return "Today";
+        if (localDate == today.AddDays(-1))
+            return "Yesterday";
+        return localDate.Year == today.Year
+            ? localDate.ToString("MMM d")
+            : localDate.ToString("MMM d, yyyy");
+    }
+
+    private static void DrawDateDivider(DateTime localDate, bool isTable)
+    {
+        var label = FormatDateDivider(localDate);
+        var scale = ImGuiHelpers.GlobalScale;
+        var vPad = 3f * scale;
+
+        if (isTable)
+        {
+            ImGui.TableNextRow();
+            ImGui.TableSetColumnIndex(1);
+        }
+
+        var availW = ImGui.GetContentRegionAvail().X;
+        var textSize = ImGui.CalcTextSize(label);
+        var startScreen = ImGui.GetCursorScreenPos();
+        var totalH = textSize.Y + vPad * 2f;
+
+        ImGui.Dummy(new Vector2(Math.Max(1f, availW), totalH));
+
+        var drawList = ImGui.GetWindowDrawList();
+        var centerY = startScreen.Y + totalH * 0.5f;
+        var textX = startScreen.X + Math.Max(0f, (availW - textSize.X) * 0.5f);
+        var gap = 8f * scale;
+        var lineCol = ImGui.GetColorU32(ImGuiCol.Separator);
+        var textCol = ImGui.GetColorU32(ImGuiCol.TextDisabled);
+
+        if (textX - gap > startScreen.X)
+            drawList.AddLine(new Vector2(startScreen.X, centerY), new Vector2(textX - gap, centerY), lineCol, 1f);
+        if (textX + textSize.X + gap < startScreen.X + availW)
+            drawList.AddLine(new Vector2(textX + textSize.X + gap, centerY), new Vector2(startScreen.X + availW, centerY), lineCol, 1f);
+
+        drawList.AddText(new Vector2(textX, startScreen.Y + vPad), textCol, label);
+    }
+
     private bool DrawMessages(Tab tab, PayloadHandler handler, bool isTable, bool moreCompact = false, float oldCellPaddingY = 0)
     {
         var restoredAnchor = false;
@@ -760,25 +877,15 @@ public partial class ChatLog : Window, IChatWindow
             if (messages.Count == 0)
                 return false;
 
-            var reset = false;
             if (LastResize is { IsRunning: true, Elapsed.TotalSeconds: > 0.25 })
             {
                 LastResize.Stop();
                 LastResize.Reset();
-                reset = true;
+                tab.MessageHeights.Clear();
             }
 
             var maxLines = Math.Max(Plugin.Config.MaxLinesToRender, Plugin.Config.InitialMessagesPerTab);
             var startLine = messages.Count > maxLines ? messages.Count - maxLines : 0;
-
-            if (reset)
-            {
-                for (var i = startLine; i < messages.Count; i++)
-                {
-                    messages[i].Height[tab.Identifier] = null;
-                    messages[i].IsVisible[tab.Identifier] = false;
-                }
-            }
 
             // Build display list (collapsed runs when enabled, otherwise direct indices).
             var collapseDuplicates = Plugin.Config.CollapseDuplicateMessages;
@@ -811,6 +918,8 @@ public partial class ChatLog : Window, IChatWindow
 
             var rowPaddingY = isTable && !moreCompact ? oldCellPaddingY * 2f : 0f;
             var defaultRowHeight = ImGui.GetTextLineHeightWithSpacing() + rowPaddingY;
+            var showDateDividers = Plugin.Config.ShowDateDividers;
+            var dividerHeight = ImGui.GetTextLineHeight() + 6f * ImGuiHelpers.GlobalScale + rowPaddingY;
 
             // Compute visible range in pure C# math — O(visible) ImGui calls per frame.
             var scrollY = ImGui.GetScrollY();
@@ -827,17 +936,23 @@ public partial class ChatLog : Window, IChatWindow
             var topSpacerHeight = 0f;
             var bottomSpacerHeight = 0f;
             var y = 0f;
+            DateTime? prevDate = null;
+            DateTime? dateBeforeFirstVisible = null;
 
             for (var d = 0; d < displayCount; d++)
             {
                 var msgIndex = collapsed != null ? collapsed[d].Index : startLine + d;
                 var msg = messages[msgIndex];
-                var h = msg.Height.TryGetValue(tab.Identifier, out var cachedH) && cachedH.HasValue
-                    ? cachedH.Value + rowPaddingY
-                    : defaultRowHeight;
+                var msgDate = showDateDividers ? msg.Date.ToLocalTime().Date : default;
+                var hasDivider = showDateDividers && prevDate != msgDate;
+                var rowExtra = hasDivider ? dividerHeight : 0f;
+
+                var h = (tab.MessageHeights.TryGetValue(msg.Id, out var cachedH)
+                    ? cachedH + rowPaddingY
+                    : defaultRowHeight) + rowExtra;
 
                 if (anchorId.HasValue && msg.Id == anchorId.Value)
-                    anchorY = baseCursorY + y;
+                    anchorY = baseCursorY + y + rowExtra;
 
                 if (firstVisible == -1)
                 {
@@ -845,27 +960,33 @@ public partial class ChatLog : Window, IChatWindow
                     {
                         firstVisible = d;
                         topSpacerHeight = y;
+                        dateBeforeFirstVisible = prevDate;
                     }
                 }
                 else if (y > bottomCull)
                 {
                     lastVisible = d - 1;
-                    // Sum remaining heights for bottom spacer
+                    var rPrevDate = prevDate;
                     for (var r = d; r < displayCount; r++)
                     {
                         var rIdx = collapsed != null ? collapsed[r].Index : startLine + r;
                         var rMsg = messages[rIdx];
-                        var rh = rMsg.Height.TryGetValue(tab.Identifier, out var rCached) && rCached.HasValue
-                            ? rCached.Value + rowPaddingY
-                            : defaultRowHeight;
+                        var rDate = showDateDividers ? rMsg.Date.ToLocalTime().Date : default;
+                        var rExtra = showDateDividers && rPrevDate != rDate ? dividerHeight : 0f;
+                        rPrevDate = rDate;
+
+                        var rh = (tab.MessageHeights.TryGetValue(rMsg.Id, out var rCached)
+                            ? rCached + rowPaddingY
+                            : defaultRowHeight) + rExtra;
                         if (anchorId.HasValue && !anchorY.HasValue && rMsg.Id == anchorId.Value)
-                            anchorY = baseCursorY + y + bottomSpacerHeight;
+                            anchorY = baseCursorY + y + bottomSpacerHeight + rExtra;
                         bottomSpacerHeight += rh;
                     }
 
                     break;
                 }
 
+                prevDate = msgDate;
                 y += h;
             }
 
@@ -885,11 +1006,20 @@ public partial class ChatLog : Window, IChatWindow
             EmitVerticalSpacer(topSpacerHeight, isTable, rowPaddingY);
 
             var lastTimestamp = string.Empty;
+            var renderPrevDate = dateBeforeFirstVisible;
             for (var d = firstVisible; d <= lastVisible; d++)
             {
                 var msgIndex = collapsed != null ? collapsed[d].Index : startLine + d;
                 var repeatCount = collapsed != null ? collapsed[d].RepeatCount : 1;
                 var message = messages[msgIndex];
+                var localTime = message.Date.ToLocalTime();
+
+                if (showDateDividers && renderPrevDate != localTime.Date)
+                {
+                    DrawDateDivider(localTime.Date, isTable);
+                    renderPrevDate = localTime.Date;
+                    lastTimestamp = string.Empty;
+                }
 
                 if (isTable)
                     ImGui.TableNextRow();
@@ -901,7 +1031,6 @@ public partial class ChatLog : Window, IChatWindow
 
                 if (tab.DisplayTimestamp)
                 {
-                    var localTime = message.Date.ToLocalTime();
                     var timestamp = localTime.ToString("t", !Plugin.Config.Use24HourClock ? null : CultureInfo.CreateSpecificCulture("de-DE"));
                     if (isTable)
                     {
@@ -953,9 +1082,7 @@ public partial class ChatLog : Window, IChatWindow
 
                 var measuredHeight = ImGui.GetCursorPosY() - rowStartY;
                 if (measuredHeight > 0.5f)
-                    message.Height[tab.Identifier] = measuredHeight;
-
-                message.IsVisible[tab.Identifier] = ImGui.IsItemVisible();
+                    tab.MessageHeights[message.Id] = measuredHeight;
             }
 
             EmitVerticalSpacer(bottomSpacerHeight, isTable, rowPaddingY);
@@ -986,7 +1113,7 @@ public partial class ChatLog : Window, IChatWindow
             if (tab.PopOut)
                 continue;
 
-            var unread = (Plugin.ActiveCwlsTab == null && tabI == Plugin.LastTab) || tab.UnreadMode == UnreadMode.None || tab.Unread == 0 ? "" : $" ({tab.Unread})";
+            var unread = (Plugin.ActiveCwlsTab == null && Plugin.ActiveLsTab == null && tabI == Plugin.LastTab) || tab.UnreadMode == UnreadMode.None || tab.Unread == 0 ? "" : $" ({tab.Unread})";
             var flags = ImGuiTabItemFlags.None;
             if (Plugin.WantedTab == tabI)
                 flags |= ImGuiTabItemFlags.SetSelected;
@@ -997,8 +1124,9 @@ public partial class ChatLog : Window, IChatWindow
             if (!tabItem.Success)
                 continue;
 
-            var hasTabSwitched = Plugin.ActiveCwlsTab != null || Plugin.LastTab != tabI;
+            var hasTabSwitched = Plugin.ActiveCwlsTab != null || Plugin.ActiveLsTab != null || Plugin.LastTab != tabI;
             Plugin.ActiveCwlsTab = null;
+            Plugin.ActiveLsTab = null;
             Plugin.LastTab = tabI;
 
             if (hasTabSwitched)
@@ -1035,7 +1163,7 @@ public partial class ChatLog : Window, IChatWindow
                     if (tab.PopOut)
                         continue;
 
-                    var isSelected = (Plugin.ActiveCwlsTab == null && Plugin.LastTab == tabI) || Plugin.WantedTab == tabI;
+                    var isSelected = (Plugin.ActiveCwlsTab == null && Plugin.ActiveLsTab == null && Plugin.LastTab == tabI) || Plugin.WantedTab == tabI;
                     var showUnread = !isSelected && tab.UnreadMode != UnreadMode.None && tab.Unread > 0;
                     var clicked = ImGui.Selectable($"{tab.Name}###log-tab-{tabI}", isSelected);
                     if (showUnread)
@@ -1045,8 +1173,9 @@ public partial class ChatLog : Window, IChatWindow
                     if (!clicked && Plugin.WantedTab != tabI)
                         continue;
 
-                    hasTabSwitched = Plugin.ActiveCwlsTab != null || Plugin.LastTab != tabI;
+                    hasTabSwitched = Plugin.ActiveCwlsTab != null || Plugin.ActiveLsTab != null || Plugin.LastTab != tabI;
                     Plugin.ActiveCwlsTab = null;
+                    Plugin.ActiveLsTab = null;
                     Plugin.LastTab = tabI;
                     if (hasTabSwitched)
                         TabSwitched(tab, previousTab);
@@ -1055,7 +1184,31 @@ public partial class ChatLog : Window, IChatWindow
                 if (Plugin.Config.ShowCwlsSidebarGroup)
                 {
                     ImGui.Separator();
-                    DrawCwlsSidebarDropdown(previousTab, ref hasTabSwitched);
+                    DrawLinkshellSidebarDropdown(
+                        "CWLS",
+                        "cwls",
+                        Plugin.CwlsTabs,
+                        isCrossWorld: true,
+                        Plugin.Config.HideEmptyCwlsSlots,
+                        Plugin.Config.HighlightUnreadCwls,
+                        Plugin.Config.CwlsUnreadHighlightColor,
+                        previousTab,
+                        ref hasTabSwitched);
+                }
+
+                if (Plugin.Config.ShowLsSidebarGroup)
+                {
+                    ImGui.Separator();
+                    DrawLinkshellSidebarDropdown(
+                        "LS",
+                        "ls",
+                        Plugin.LsTabs,
+                        isCrossWorld: false,
+                        Plugin.Config.HideEmptyLsSlots,
+                        Plugin.Config.HighlightUnreadCwls,
+                        Plugin.Config.CwlsUnreadHighlightColor,
+                        previousTab,
+                        ref hasTabSwitched);
                 }
             }
         }
@@ -1068,6 +1221,7 @@ public partial class ChatLog : Window, IChatWindow
 
         Plugin.WantedTab = null;
         Plugin.WantedCwlsTab = null;
+        Plugin.WantedLsTab = null;
     }
 
     private static void DrawSidebarUnreadBadge(uint unreadCount, Vector4? accentColor)
@@ -1096,22 +1250,32 @@ public partial class ChatLog : Window, IChatWindow
         drawList.AddText(new Vector2(badgeX, badgeY), textCol, badgeText);
     }
 
-    private void DrawCwlsSidebarDropdown(Tab previousTab, ref bool hasTabSwitched)
+    private void DrawLinkshellSidebarDropdown(
+        string groupTitle,
+        string idPrefix,
+        Tab[] groupTabs,
+        bool isCrossWorld,
+        bool hideEmpty,
+        bool highlightEnabled,
+        Vector4 highlightColor,
+        Tab previousTab,
+        ref bool hasTabSwitched)
     {
+        var activeSlot = isCrossWorld ? Plugin.ActiveCwlsTab : Plugin.ActiveLsTab;
+        var wantedSlot = isCrossWorld ? Plugin.WantedCwlsTab : Plugin.WantedLsTab;
+
         uint totalUnread = 0;
-        for (var i = 0; i < Plugin.CwlsTabs.Length; i++)
+        for (var i = 0; i < groupTabs.Length; i++)
         {
-            if (Plugin.ActiveCwlsTab != i)
-                totalUnread += Plugin.CwlsTabs[i].Unread;
+            if (activeSlot != i)
+                totalUnread += groupTabs[i].Unread;
         }
 
-        var highlightEnabled = Plugin.Config.HighlightUnreadCwls;
-        var highlightColor = Plugin.Config.CwlsUnreadHighlightColor;
         var highlightHeader = highlightEnabled && totalUnread > 0;
 
         bool treeOpen;
         using (ImRaii.PushColor(ImGuiCol.Text, highlightColor, highlightHeader))
-            treeOpen = ImGui.TreeNodeEx("CWLS###cwls-sidebar-group", ImGuiTreeNodeFlags.SpanAvailWidth);
+            treeOpen = ImGui.TreeNodeEx($"{groupTitle}###{idPrefix}-sidebar-group", ImGuiTreeNodeFlags.SpanAvailWidth);
 
         if (totalUnread > 0)
             DrawSidebarUnreadBadge(totalUnread, highlightEnabled ? highlightColor : null);
@@ -1121,26 +1285,27 @@ public partial class ChatLog : Window, IChatWindow
 
         try
         {
-
             var drawnCount = 0;
-            for (var i = 0; i < Plugin.CwlsTabs.Length; i++)
+            for (var i = 0; i < groupTabs.Length; i++)
             {
-                var cwlsTab = Plugin.CwlsTabs[i];
-                var cwlsName = Chat.GetCrossLinkshellName((uint)i);
-                var isEmpty = string.IsNullOrWhiteSpace(cwlsName);
-                var isSelected = Plugin.ActiveCwlsTab == i || Plugin.WantedCwlsTab == i;
+                var slotTab = groupTabs[i];
+                var slotName = isCrossWorld
+                    ? Chat.GetCrossLinkshellName((uint)i)
+                    : Chat.GetLinkshellName((uint)i);
+                var isEmpty = string.IsNullOrWhiteSpace(slotName);
+                var isSelected = activeSlot == i || wantedSlot == i;
 
-                if (Plugin.Config.HideEmptyCwlsSlots && isEmpty && !isSelected)
+                if (hideEmpty && isEmpty && !isSelected)
                     continue;
 
                 drawnCount++;
-                cwlsTab.Name = isEmpty ? $"CWLS {i + 1}" : $"[{i + 1}] {cwlsName}";
+                slotTab.Name = isEmpty ? $"{groupTitle} {i + 1}" : $"[{i + 1}] {slotName}";
 
-                var hasUnread = !isSelected && cwlsTab.Unread > 0;
+                var hasUnread = !isSelected && slotTab.Unread > 0;
                 var shouldHighlight = highlightEnabled && hasUnread;
                 var label = isEmpty
-                    ? $"{i + 1}. (Empty)###cwls-tab-{i}"
-                    : $"{i + 1}. {cwlsName}###cwls-tab-{i}";
+                    ? $"{i + 1}. (Empty)###{idPrefix}-tab-{i}"
+                    : $"{i + 1}. {slotName}###{idPrefix}-tab-{i}";
 
                 var textCol = shouldHighlight
                     ? highlightColor
@@ -1163,29 +1328,39 @@ public partial class ChatLog : Window, IChatWindow
                 }
 
                 if (hasUnread)
-                    DrawSidebarUnreadBadge(cwlsTab.Unread, highlightEnabled ? highlightColor : null);
+                    DrawSidebarUnreadBadge(slotTab.Unread, highlightEnabled ? highlightColor : null);
 
-                using (var ctx = ImRaii.ContextPopupItem($"cwls-context-menu-{i}"))
+                using (var ctx = ImRaii.ContextPopupItem($"{idPrefix}-context-menu-{i}"))
                 {
                     if (ctx.Success)
                     {
                         if (ImGui.Selectable("Clear log"))
-                            cwlsTab.Clear();
+                            slotTab.Clear();
                     }
                 }
 
-                if (!clicked && Plugin.WantedCwlsTab != i)
+                if (!clicked && wantedSlot != i)
                     continue;
 
-                hasTabSwitched = Plugin.ActiveCwlsTab != i;
-                Plugin.ActiveCwlsTab = i;
-                cwlsTab.Unread = 0;
+                hasTabSwitched = activeSlot != i;
+                if (isCrossWorld)
+                {
+                    Plugin.ActiveCwlsTab = i;
+                    Plugin.ActiveLsTab = null;
+                }
+                else
+                {
+                    Plugin.ActiveLsTab = i;
+                    Plugin.ActiveCwlsTab = null;
+                }
+
+                slotTab.Unread = 0;
                 if (hasTabSwitched)
-                    TabSwitched(cwlsTab, previousTab);
+                    TabSwitched(slotTab, previousTab);
             }
 
             if (drawnCount == 0)
-                ImGui.TextDisabled("No CWLS joined");
+                ImGui.TextDisabled($"No {groupTitle} joined");
         }
         finally
         {
