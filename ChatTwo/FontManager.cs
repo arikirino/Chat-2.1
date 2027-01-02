@@ -50,6 +50,9 @@ public class FontManager
 
     private unsafe void SetUpRanges()
     {
+        // Read ingame supported glyph table once instead of twice
+        var fdtReader = new FdtReader(Plugin.DataManager.GetFile("common/font/axis_12.fdt")!.Data);
+
         ushort[] BuildRange(IReadOnlyList<ushort>? chars, params nint[] ranges)
         {
             var builder = new ImFontGlyphRangesBuilderPtr(ImGuiNative.ImFontGlyphRangesBuilder());
@@ -71,8 +74,7 @@ public class FontManager
             }
 
             // Ingame supported ranges
-            var reader = new FdtReader(Plugin.DataManager.GetFile("common/font/axis_12.fdt")!.Data);
-            foreach (var c in reader.Glyphs)
+            foreach (var c in fdtReader.Glyphs)
                 builder.AddChar(c.Char);
 
             // various symbols

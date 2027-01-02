@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Numerics;
 using System.Text;
 using ChatTwo.Code;
@@ -26,13 +27,6 @@ public static class ImGuiUtil
         Plugin = plugin;
     }
 
-    private static readonly ImGuiMouseButton[] Buttons =
-    [
-        ImGuiMouseButton.Left,
-        ImGuiMouseButton.Middle,
-        ImGuiMouseButton.Right
-    ];
-
     private static Payload? Hovered;
     private static Payload? LastLink;
     private static readonly List<(Vector2, Vector2)> PayloadBounds = [];
@@ -40,7 +34,8 @@ public static class ImGuiUtil
     public static void PostPayload(Chunk chunk, PayloadHandler? handler)
     {
         var payload = chunk.Link;
-        if (payload != null && ImGui.IsItemHovered())
+        var isHovered = ImGui.IsItemHovered();
+        if (payload != null && isHovered)
         {
             Hovered = payload;
             ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
@@ -51,20 +46,75 @@ public static class ImGuiUtil
             Hovered = null;
         }
 
-        if (handler == null)
+        if (handler == null || !isHovered)
             return;
 
-        foreach (var button in Buttons)
-            if (ImGui.IsItemClicked(button))
-                handler.Click(chunk, payload, button);
+        if (ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+            handler.Click(chunk, payload, ImGuiMouseButton.Left);
+        if (ImGui.IsMouseClicked(ImGuiMouseButton.Middle))
+            handler.Click(chunk, payload, ImGuiMouseButton.Middle);
+        if (ImGui.IsMouseClicked(ImGuiMouseButton.Right))
+            handler.Click(chunk, payload, ImGuiMouseButton.Right);
     }
 
-    public static unsafe void WrapText(string csText, Chunk chunk, PayloadHandler? handler, Vector4 defaultText, float lineWidth)
+    public static void WrapText(string csText, Chunk chunk, PayloadHandler? handler, Vector4 defaultText, float lineWidth)
     {
-        void Text(byte* text, byte* textEnd)
-        {
-            var oldPos = ImGui.GetCursorScreenPos();
+        if (csText.Length == 0)
+            return;
 
+        var maxBytes = Encoding.UTF8.GetMaxByteCount(csText.Length);
+        if (maxBytes <= 512)
+        {
+            Span<byte> stackBuf = stackalloc byte[maxBytes];
+            var written = Encoding.UTF8.GetBytes(csText, stackBuf);
+            WrapUtf8(stackBuf[..written], chunk, handler, defaultText, lineWidth);
+            return;
+        }
+
+        var rented = ArrayPool<byte>.Shared.Rent(maxBytes);
+        try
+        {
+            var written = Encoding.UTF8.GetBytes(csText, rented);
+            WrapUtf8(rented.AsSpan(0, written), chunk, handler, defaultText, lineWidth);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    public static unsafe void WrapUtf8(ReadOnlySpan<byte> utf8Bytes, Chunk chunk, PayloadHandler? handler, Vector4 defaultText, float lineWidth)
+    {
+        if (utf8Bytes.IsEmpty)
+            return;
+
+        var font = ImGui.GetFont().Handle;
+        var scale = ImGuiHelpers.GlobalScale;
+        var hasLink = chunk.Link != null;
+        var drawList = hasLink ? ImGui.GetWindowDrawList() : default;
+        var highlightCol = 0u;
+        if (hasLink)
+        {
+            defaultText.W = 0.25f;
+            highlightCol = ColourUtil.Vector4ToAbgr(defaultText);
+        }
+
+        void EmitText(byte* text, byte* textEnd)
+        {
+            if (!hasLink)
+            {
+                ImGuiNative.TextUnformatted(text, textEnd);
+                PostPayload(chunk, handler);
+                if (LastLink != null)
+                {
+                    PayloadBounds.Clear();
+                    LastLink = null;
+                }
+
+                return;
+            }
+
+            var oldPos = ImGui.GetCursorScreenPos();
             ImGuiNative.TextUnformatted(text, textEnd);
             PostPayload(chunk, handler);
 
@@ -75,96 +125,111 @@ public static class ImGuiUtil
 
             if (Hovered != null && ReferenceEquals(Hovered, chunk.Link))
             {
-                defaultText.W = 0.25f;
-                var actualCol = ColourUtil.Vector4ToAbgr(defaultText);
-                ImGui.GetWindowDrawList().AddRectFilled(oldPos, oldPos + ImGui.GetItemRectSize(), actualCol);
+                drawList.AddRectFilled(oldPos, oldPos + ImGui.GetItemRectSize(), highlightCol);
 
-                foreach (var (start, size) in PayloadBounds)
-                    ImGui.GetWindowDrawList().AddRectFilled(start, start + size, actualCol);
+                for (var i = 0; i < PayloadBounds.Count; i++)
+                {
+                    var (start, size) = PayloadBounds[i];
+                    drawList.AddRectFilled(start, start + size, highlightCol);
+                }
 
                 PayloadBounds.Clear();
             }
-
-            if (Hovered == null && chunk.Link != null)
+            else if (Hovered == null)
+            {
                 PayloadBounds.Add((oldPos, ImGui.GetItemRectSize()));
+            }
         }
 
-        if (csText.Length == 0)
-            return;
-
-        foreach (var part in csText.Split(["\r\n", "\r", "\n"], StringSplitOptions.None))
+        fixed (byte* rawStart = utf8Bytes)
         {
-            var bytes = Encoding.UTF8.GetBytes(part);
-            fixed (byte* rawText = bytes)
-            {
-                var text = rawText;
-                var textEnd = text + bytes.Length;
+            var totalEnd = rawStart + utf8Bytes.Length;
+            var lineStart = rawStart;
 
-                // empty string
-                if (text == null)
+            while (true)
+            {
+                // Scan to next CR/LF without allocating Split strings
+                var lineEnd = lineStart;
+                while (lineEnd < totalEnd && *lineEnd != (byte)'\n' && *lineEnd != (byte)'\r')
+                    lineEnd++;
+
+                var text = lineStart;
+                var textEnd = lineEnd;
+
+                if (text == textEnd)
                 {
                     ImGui.TextUnformatted("");
-                    continue;
-                }
-
-                var widthLeft = ImGui.GetContentRegionAvail().X;
-                var endPrevLine = ImGuiNative.CalcWordWrapPositionA(ImGui.GetFont().Handle, ImGuiHelpers.GlobalScale, text, textEnd, widthLeft);
-                if (endPrevLine == null)
-                    continue;
-
-                var firstSpace = FindFirstSpace(text, textEnd);
-                var properBreak = firstSpace <= endPrevLine;
-                if (properBreak)
-                {
-                    Text(text, endPrevLine);
                 }
                 else
                 {
-                    if (lineWidth == 0f)
+                    var widthLeft = ImGui.GetContentRegionAvail().X;
+                    var endPrevLine = ImGuiNative.CalcWordWrapPositionA(font, scale, text, textEnd, widthLeft);
+                    if (endPrevLine != null)
                     {
-                        ImGui.TextUnformatted("");
-                    }
-                    else
-                    {
-                        // check if the next bit is longer than the entire line width
-                        var wrapPos = ImGuiNative.CalcWordWrapPositionA(ImGui.GetFont().Handle, ImGuiHelpers.GlobalScale, text, firstSpace, lineWidth);
+                        var firstSpace = FindFirstSpace(text, textEnd);
+                        var properBreak = firstSpace <= endPrevLine;
+                        if (properBreak)
+                        {
+                            EmitText(text, endPrevLine);
+                        }
+                        else
+                        {
+                            if (lineWidth == 0f)
+                            {
+                                ImGui.TextUnformatted("");
+                            }
+                            else
+                            {
+                                // check if the next bit is longer than the entire line width
+                                var wrapPos = ImGuiNative.CalcWordWrapPositionA(font, scale, text, firstSpace, lineWidth);
 
-                        // only go to next line is it's going to wrap at the space
-                        if (wrapPos >= firstSpace)
-                            ImGui.TextUnformatted("");
-                    }
-                }
+                                // only go to next line if it's going to wrap at the space
+                                if (wrapPos >= firstSpace)
+                                    ImGui.TextUnformatted("");
+                            }
+                        }
 
-                widthLeft = ImGui.GetContentRegionAvail().X;
-                while (endPrevLine < textEnd)
-                {
-                    if (properBreak)
-                        text = endPrevLine;
-
-                    // skip a space at start of line
-                    if (*text == ' ')
-                        ++text;
-
-                    var newEnd = ImGuiNative.CalcWordWrapPositionA(ImGui.GetFont().Handle, ImGuiHelpers.GlobalScale, text, textEnd, widthLeft);
-                    if (properBreak && newEnd == endPrevLine)
-                        break;
-
-                    endPrevLine = newEnd;
-                    if (endPrevLine == null)
-                    {
-                        ImGui.TextUnformatted("");
-                        ImGui.TextUnformatted("");
-                        break;
-                    }
-
-                    Text(text, endPrevLine);
-
-                    if (!properBreak)
-                    {
-                        properBreak = true;
                         widthLeft = ImGui.GetContentRegionAvail().X;
+                        while (endPrevLine < textEnd)
+                        {
+                            if (properBreak)
+                                text = endPrevLine;
+
+                            // skip a space at start of line
+                            if (*text == ' ')
+                                ++text;
+
+                            var newEnd = ImGuiNative.CalcWordWrapPositionA(font, scale, text, textEnd, widthLeft);
+                            if (properBreak && newEnd == endPrevLine)
+                                break;
+
+                            endPrevLine = newEnd;
+                            if (endPrevLine == null)
+                            {
+                                ImGui.TextUnformatted("");
+                                ImGui.TextUnformatted("");
+                                break;
+                            }
+
+                            EmitText(text, endPrevLine);
+
+                            if (!properBreak)
+                            {
+                                properBreak = true;
+                                widthLeft = ImGui.GetContentRegionAvail().X;
+                            }
+                        }
                     }
                 }
+
+                if (lineEnd >= totalEnd)
+                    break;
+
+                // Advance past \r\n, \r, or \n
+                if (*lineEnd == (byte)'\r' && lineEnd + 1 < totalEnd && *(lineEnd + 1) == (byte)'\n')
+                    lineStart = lineEnd + 2;
+                else
+                    lineStart = lineEnd + 1;
             }
         }
     }
@@ -172,8 +237,11 @@ public static class ImGuiUtil
     private static unsafe byte* FindFirstSpace(byte* text, byte* textEnd)
     {
         for (var i = text; i < textEnd; i++)
-            if (char.IsWhiteSpace((char) *i))
+        {
+            var b = *i;
+            if (b == (byte)' ' || (b <= 0x20 && (b == (byte)'\t' || b == (byte)'\n' || b == (byte)'\r' || b == 0x0B || b == 0x0C)))
                 return i;
+        }
 
         return textEnd;
     }

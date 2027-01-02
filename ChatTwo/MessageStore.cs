@@ -59,11 +59,11 @@ public class PayloadMessagePackFormatter : IMessagePackFormatter<Payload?>
                 break;
             case UriPayload uriPayload:
                 writer.WriteUInt8((byte)PayloadMessagePackType.Uri);
-                writer.WriteString(Encoding.UTF8.GetBytes(uriPayload.Uri.ToString()));
+                writer.Write(uriPayload.Uri.ToString());
                 break;
             case EmotePayload emotePayload:
                 writer.WriteUInt8((byte)PayloadMessagePackType.Emote);
-                writer.WriteString(Encoding.UTF8.GetBytes(emotePayload.Code));
+                writer.Write(emotePayload.Code);
                 break;
             default:
                 writer.WriteUInt8((byte)PayloadMessagePackType.Other);
@@ -122,6 +122,19 @@ public class MessageStore : IDisposable
 
     private readonly object WriteLock = new();
     private SqliteConnection Connection { get; set; }
+    private SqliteCommand? _upsertCmd;
+    private SqliteParameter _pId = null!;
+    private SqliteParameter _pReceiver = null!;
+    private SqliteParameter _pContentId = null!;
+    private SqliteParameter _pDate = null!;
+    private SqliteParameter _pChatType = null!;
+    private SqliteParameter _pSourceKind = null!;
+    private SqliteParameter _pTargetKind = null!;
+    private SqliteParameter _pSender = null!;
+    private SqliteParameter _pContent = null!;
+    private SqliteParameter _pSenderSource = null!;
+    private SqliteParameter _pContentSource = null!;
+    private SqliteParameter _pExtraChatChannel = null!;
 
     public static readonly MessagePackSerializerOptions MsgPackOptions = MessagePackSerializerOptions.Standard
         .WithResolver(CompositeResolver.Create([new PayloadMessagePackFormatter(), new SeStringMessagePackFormatter()], [StandardResolver.Instance]));
@@ -136,8 +149,13 @@ public class MessageStore : IDisposable
 
     public void Dispose()
     {
-        Connection.Close();
-        Connection.Dispose();
+        lock (WriteLock)
+        {
+            _upsertCmd?.Dispose();
+            _upsertCmd = null;
+            Connection.Close();
+            Connection.Dispose();
+        }
         // Closing the connection doesn't immediately release the file.
         GC.Collect();
         GC.WaitForPendingFinalizers();
@@ -157,8 +175,9 @@ public class MessageStore : IDisposable
         conn.Open();
         conn.Execute(@"PRAGMA journal_mode=WAL;");
         conn.Execute(@"PRAGMA synchronous=NORMAL;");
-        if (DalamudUtil.IsWine())
-            conn.Execute(@"PRAGMA cache_size = 32768;");
+        conn.Execute(@"PRAGMA temp_store=MEMORY;");
+        conn.Execute(@"PRAGMA mmap_size=67108864;");
+        conn.Execute(DalamudUtil.IsWine() ? @"PRAGMA cache_size = 32768;" : @"PRAGMA cache_size = -16384;");
         return conn;
     }
 
@@ -174,6 +193,10 @@ public class MessageStore : IDisposable
 
         var conn = new SqliteConnection(uriBuilder.ToString());
         conn.Open();
+        conn.Execute(@"PRAGMA temp_store=MEMORY;");
+        conn.Execute(@"PRAGMA cache_size=-8192;");
+        conn.Execute(@"PRAGMA mmap_size=67108864;");
+        conn.Execute(@"PRAGMA query_only=ON;");
         return conn;
     }
 
@@ -486,70 +509,157 @@ public class MessageStore : IDisposable
         }
     }
 
+    private SqliteCommand GetOrCreateUpsertCommandLocked()
+    {
+        if (_upsertCmd != null)
+            return _upsertCmd;
+
+        var cmd = Connection.CreateCommand();
+        cmd.CommandText = @"
+            INSERT INTO messages (
+                Id,
+                Receiver,
+                ContentId,
+                Date,
+                ChatType,
+                SourceKind,
+                TargetKind,
+                Sender,
+                Content,
+                SenderSource,
+                ContentSource,
+                ExtraChatChannel,
+                Deleted
+            ) VALUES (
+                $Id,
+                $Receiver,
+                $ContentId,
+                $Date,
+                $ChatType,
+                $SourceKind,
+                $TargetKind,
+                $Sender,
+                $Content,
+                $SenderSource,
+                $ContentSource,
+                $ExtraChatChannel,
+                false
+            )
+            ON CONFLICT (id) DO UPDATE SET
+                Receiver = excluded.Receiver,
+                ContentId = excluded.ContentId,
+                Date = excluded.Date,
+                ChatType = excluded.ChatType,
+                SourceKind = excluded.SourceKind,
+                TargetKind = excluded.TargetKind,
+                Sender = excluded.Sender,
+                Content = excluded.Content,
+                SenderSource = excluded.SenderSource,
+                ContentSource = excluded.ContentSource,
+                ExtraChatChannel = excluded.ExtraChatChannel,
+                Deleted = false;
+        ";
+
+        _pId = cmd.Parameters.Add("$Id", SqliteType.Blob);
+        _pReceiver = cmd.Parameters.Add("$Receiver", SqliteType.Integer);
+        _pContentId = cmd.Parameters.Add("$ContentId", SqliteType.Integer);
+        _pDate = cmd.Parameters.Add("$Date", SqliteType.Integer);
+        _pChatType = cmd.Parameters.Add("$ChatType", SqliteType.Integer);
+        _pSourceKind = cmd.Parameters.Add("$SourceKind", SqliteType.Integer);
+        _pTargetKind = cmd.Parameters.Add("$TargetKind", SqliteType.Integer);
+        _pSender = cmd.Parameters.Add("$Sender", SqliteType.Blob);
+        _pContent = cmd.Parameters.Add("$Content", SqliteType.Blob);
+        _pSenderSource = cmd.Parameters.Add("$SenderSource", SqliteType.Blob);
+        _pContentSource = cmd.Parameters.Add("$ContentSource", SqliteType.Blob);
+        _pExtraChatChannel = cmd.Parameters.Add("$ExtraChatChannel", SqliteType.Blob);
+
+        cmd.Prepare();
+        _upsertCmd = cmd;
+        return cmd;
+    }
+
+    private void ExecuteUpsertLocked(SqliteCommand cmd, Message message, byte[] senderBytes, byte[] contentBytes, byte[] senderSourceBytes, byte[] contentSourceBytes)
+    {
+        _pId.Value = message.Id;
+        _pReceiver.Value = message.Receiver;
+        _pContentId.Value = message.ContentId;
+        _pDate.Value = message.Date.ToUnixTimeMilliseconds();
+        _pChatType.Value = message.Code.Type;
+        _pSourceKind.Value = message.Code.Source;
+        _pTargetKind.Value = message.Code.Target;
+        _pSender.Value = senderBytes;
+        _pContent.Value = contentBytes;
+        _pSenderSource.Value = senderSourceBytes;
+        _pContentSource.Value = contentSourceBytes;
+        _pExtraChatChannel.Value = message.ExtraChatChannel;
+        cmd.ExecuteNonQuery();
+    }
+
     public void UpsertMessage(Message message)
     {
+        // Serialize MessagePack payloads outside WriteLock so serialization never blocks other DB operations.
+        var senderBytes = MessagePackSerializer.Serialize(message.Sender, MsgPackOptions);
+        var contentBytes = MessagePackSerializer.Serialize(message.Content, MsgPackOptions);
+        var senderSourceBytes = MessagePackSerializer.Serialize(message.SenderSource, MsgPackOptions);
+        var contentSourceBytes = MessagePackSerializer.Serialize(message.ContentSource, MsgPackOptions);
+
         lock (WriteLock)
         {
-            using var cmd = Connection.CreateCommand();
-            cmd.CommandText = @"
-                INSERT INTO messages (
-                    Id,
-                    Receiver,
-                    ContentId,
-                    Date,
-                    ChatType,
-                    SourceKind,
-                    TargetKind,
-                    Sender,
-                    Content,
-                    SenderSource,
-                    ContentSource,
-                    ExtraChatChannel,
-                    Deleted
-                ) VALUES (
-                    $Id,
-                    $Receiver,
-                    $ContentId,
-                    $Date,
-                    $ChatType,
-                    $SourceKind,
-                    $TargetKind,
-                    $Sender,
-                    $Content,
-                    $SenderSource,
-                    $ContentSource,
-                    $ExtraChatChannel,
-                    false
-                )
-                ON CONFLICT (id) DO UPDATE SET
-                    Receiver = excluded.Receiver,
-                    ContentId = excluded.ContentId,
-                    Date = excluded.Date,
-                    ChatType = excluded.ChatType,
-                    SourceKind = excluded.SourceKind,
-                    TargetKind = excluded.TargetKind,
-                    Sender = excluded.Sender,
-                    Content = excluded.Content,
-                    SenderSource = excluded.SenderSource,
-                    ContentSource = excluded.ContentSource,
-                    ExtraChatChannel = excluded.ExtraChatChannel,
-                    Deleted = false;
-            ";
+            var cmd = GetOrCreateUpsertCommandLocked();
+            cmd.Transaction = null;
+            ExecuteUpsertLocked(cmd, message, senderBytes, contentBytes, senderSourceBytes, contentSourceBytes);
+        }
+    }
 
-            cmd.Parameters.AddWithValue("$Id", message.Id);
-            cmd.Parameters.AddWithValue("$Receiver", message.Receiver);
-            cmd.Parameters.AddWithValue("$ContentId", message.ContentId);
-            cmd.Parameters.AddWithValue("$Date", message.Date.ToUnixTimeMilliseconds());
-            cmd.Parameters.AddWithValue("$ChatType", message.Code.Type);
-            cmd.Parameters.AddWithValue("$SourceKind", message.Code.Source);
-            cmd.Parameters.AddWithValue("$TargetKind", message.Code.Target);
-            cmd.Parameters.AddWithValue("$Sender", MessagePackSerializer.Serialize(message.Sender, MsgPackOptions));
-            cmd.Parameters.AddWithValue("$Content", MessagePackSerializer.Serialize(message.Content, MsgPackOptions));
-            cmd.Parameters.AddWithValue("$SenderSource", MessagePackSerializer.Serialize(message.SenderSource, MsgPackOptions));
-            cmd.Parameters.AddWithValue("$ContentSource", MessagePackSerializer.Serialize(message.ContentSource, MsgPackOptions));
-            cmd.Parameters.AddWithValue("$ExtraChatChannel", message.ExtraChatChannel);
+    public void UpsertMessages(IReadOnlyList<Message> messages)
+    {
+        if (messages.Count == 0)
+            return;
 
-            cmd.ExecuteNonQuery();
+        if (messages.Count == 1)
+        {
+            UpsertMessage(messages[0]);
+            return;
+        }
+
+        // Pre-serialize all payloads outside the write lock
+        var serialized = new (Message Msg, byte[] Sender, byte[] Content, byte[] SenderSource, byte[] ContentSource)[messages.Count];
+        for (var i = 0; i < messages.Count; i++)
+        {
+            var msg = messages[i];
+            serialized[i] = (
+                msg,
+                MessagePackSerializer.Serialize(msg.Sender, MsgPackOptions),
+                MessagePackSerializer.Serialize(msg.Content, MsgPackOptions),
+                MessagePackSerializer.Serialize(msg.SenderSource, MsgPackOptions),
+                MessagePackSerializer.Serialize(msg.ContentSource, MsgPackOptions)
+            );
+        }
+
+        lock (WriteLock)
+        {
+            var cmd = GetOrCreateUpsertCommandLocked();
+            using var tx = Connection.BeginTransaction();
+            cmd.Transaction = tx;
+            try
+            {
+                for (var i = 0; i < serialized.Length; i++)
+                {
+                    var item = serialized[i];
+                    ExecuteUpsertLocked(cmd, item.Msg, item.Sender, item.Content, item.SenderSource, item.ContentSource);
+                }
+
+                tx.Commit();
+            }
+            catch
+            {
+                tx.Rollback();
+                throw;
+            }
+            finally
+            {
+                cmd.Transaction = null;
+            }
         }
     }
 
@@ -687,26 +797,62 @@ public class MessageStore : IDisposable
 
             var rowsRead = 0;
             long? oldestRowMs = null;
+            var errorCount = 0;
+            const int maxErrorLogs = 10;
 
-            using var enumerator = new MessageEnumerator(cmd.ExecuteReader());
-            foreach (var msg in enumerator)
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
             {
                 rowsRead++;
-                oldestRowMs = msg.Date.ToUnixTimeMilliseconds();
+                var id = Guid.Empty;
+                try
+                {
+                    id = reader.GetGuid(0);
+                    var dateMs = reader.GetInt64(3);
+                    oldestRowMs = dateMs;
 
-                if (!seen.Add(msg.Id))
-                    continue;
+                    if (!seen.Add(id))
+                        continue;
 
-                if (!tab.Matches(msg))
-                    continue;
+                    var contentId = (ulong)reader.GetInt64(2);
+                    var code = new ChatCode((byte)reader.GetInt32(4), (byte)reader.GetInt32(5), (byte)reader.GetInt32(6));
+                    var extraChatChannel = reader.GetGuid(11);
 
-                matched.Add(msg);
-                if (matched.Count > limit)
-                    break;
+                    // Pre-filter on cheap scalar columns BEFORE deserializing the 4 MessagePack blobs.
+                    if (!CanRowMatchTab(tab, code, contentId, extraChatChannel, out var needsPostMatch))
+                        continue;
+
+                    var msg = new Message(
+                        id,
+                        (ulong)reader.GetInt64(1),
+                        contentId,
+                        DateTimeOffset.FromUnixTimeMilliseconds(dateMs),
+                        code,
+                        MessagePackSerializer.Deserialize<List<Chunk>>(reader.GetFieldValue<byte[]>(7), MsgPackOptions),
+                        MessagePackSerializer.Deserialize<List<Chunk>>(reader.GetFieldValue<byte[]>(8), MsgPackOptions),
+                        MessagePackSerializer.Deserialize<SeString>(reader.GetFieldValue<byte[]>(9), MsgPackOptions),
+                        MessagePackSerializer.Deserialize<SeString>(reader.GetFieldValue<byte[]>(10), MsgPackOptions),
+                        extraChatChannel
+                    );
+
+                    if (needsPostMatch && !tab.Matches(msg))
+                        continue;
+
+                    matched.Add(msg);
+                    if (matched.Count > limit)
+                        break;
+                }
+                catch (Exception e)
+                {
+                    if (errorCount < maxErrorLogs)
+                        Plugin.Log.Error($"Exception while reading message '{id}' from database: {e}");
+                    errorCount++;
+                    if (errorCount == maxErrorLogs)
+                        Plugin.Log.Error("Further parsing errors will not be logged");
+                    if (id != Guid.Empty)
+                        failedIds.Add(id);
+                }
             }
-
-            if (enumerator.DidError)
-                failedIds.AddRange(enumerator.FailedMessageIds());
 
             if (matched.Count > limit)
             {
@@ -737,6 +883,47 @@ public class MessageStore : IDisposable
 
         matched.Reverse();
         return matched;
+    }
+
+    /// <summary>
+    /// Fast scalar-column pre-check matching <see cref="Tab.Matches"/> without deserializing MessagePack blobs.
+    /// </summary>
+    private static bool CanRowMatchTab(Tab tab, ChatCode code, ulong contentId, Guid extraChatChannel, out bool needsPostMatch)
+    {
+        needsPostMatch = false;
+
+        if (tab.Channel == InputChannel.Tell && tab.TellTarget.IsSet())
+        {
+            if (!code.IsPlayerMessage())
+                return false;
+
+            if (tab.TellTarget.ContentId == 0)
+            {
+                needsPostMatch = true;
+                return true;
+            }
+
+            if (!tab.AllSenderMessages && code.Type != ChatType.TellIncoming && code.Type != ChatType.TellOutgoing)
+                return false;
+
+            return tab.TellTarget.ContentId == contentId;
+        }
+
+        if (extraChatChannel != Guid.Empty)
+            return tab.ExtraChatAll || tab.ExtraChatChannels.Contains(extraChatChannel);
+
+        if (code.Type.IsGm())
+            return true;
+
+        if (!tab.SelectedChannels.TryGetValue(code.Type, out var sources))
+            return false;
+
+        if (code.Source is 0)
+            return true;
+
+        var source = (ChatSource)(1 << (int)code.Source);
+        var target = (ChatSource)(1 << (int)code.Target);
+        return sources.Item1.HasFlag(source) || sources.Item2.HasFlag(target);
     }
 
     /// <summary>

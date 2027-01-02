@@ -101,6 +101,13 @@ public unsafe class GameFunctions : IDisposable
         SetAddonInteractable("ChatLog", interactable);
     }
 
+    public static void HideAddonIfVisible(string name)
+    {
+        var addon = GetAddon<AtkUnitBase>(name);
+        if (addon != null && addon->IsVisible)
+            addon->IsVisible = false;
+    }
+
     public static bool IsAddonInteractable(string name)
     {
         var addon = GetAddon<AtkUnitBase>(name);

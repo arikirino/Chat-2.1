@@ -259,10 +259,9 @@ public sealed class Database : ISettingsTab
         stopwatch.Stop();
         Plugin.Log.Info($"Crafted {count} messages in {elapsedTicks} ticks ({elapsedTicks / TimeSpan.TicksPerMillisecond}ms)");
 
-        // Insert
+        // Insert in a single batched transaction
         stopwatch = Stopwatch.StartNew();
-        foreach (var message in messages)
-            Plugin.MessageManager.Store.UpsertMessage(message);
+        Plugin.MessageManager.Store.UpsertMessages(messages);
 
         elapsedTicks = stopwatch.ElapsedTicks;
         stopwatch.Stop();

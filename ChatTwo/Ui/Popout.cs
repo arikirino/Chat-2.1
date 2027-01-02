@@ -80,7 +80,7 @@ public class Popout : Window, IChatWindow
     public override void PreDraw()
     {
         if (Plugin.Config is { OverrideStyle: true, ChosenStyle: not null })
-            StyleModel.GetConfiguredStyles()?.FirstOrDefault(style => style.Name == Plugin.Config.ChosenStyle)?.Push();
+            Plugin.ChatLog.GetCachedOverrideStyle()?.Push();
 
         Flags = ImGuiWindowFlags.None;
         if (!Plugin.Config.ShowPopOutTitleBar)
@@ -158,7 +158,7 @@ public class Popout : Window, IChatWindow
         Plugin.ChatLog.PopOutDocked[Idx] = ImGui.IsWindowDocked();
 
         if (Plugin.Config is { OverrideStyle: true, ChosenStyle: not null })
-            StyleModel.GetConfiguredStyles()?.FirstOrDefault(style => style.Name == Plugin.Config.ChosenStyle)?.Pop();
+            Plugin.ChatLog.GetCachedOverrideStyle()?.Pop();
     }
 
     public override void OnClose()

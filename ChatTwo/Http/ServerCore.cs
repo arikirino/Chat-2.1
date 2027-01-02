@@ -31,14 +31,20 @@ public class ServerCore : IAsyncDisposable
 
     private void FrameworkUpdate(IFramework _)
     {
-        foreach (var (idx, tab) in Plugin.Config.Tabs.Index())
+        if (!HostContext.IsActive || HostContext.EventConnections.Count == 0)
+            return;
+
+        var tabs = Plugin.Config.Tabs;
+        for (var idx = 0; idx < tabs.Count; idx++)
         {
+            var tab = tabs[idx];
             if (tab.Unread == tab.LastSendUnread)
                 continue;
 
             tab.LastSendUnread = tab.Unread;
-            foreach (var eventServer in HostContext.EventConnections)
-                eventServer.OutboundQueue.Enqueue(new ChatTabUnreadStateEvent(new ChatTabUnreadState(idx, tab.Unread)));
+            var evt = new ChatTabUnreadStateEvent(new ChatTabUnreadState(idx, tab.Unread));
+            for (var c = 0; c < HostContext.EventConnections.Count; c++)
+                HostContext.EventConnections[c].OutboundQueue.Enqueue(evt);
         }
     }
 

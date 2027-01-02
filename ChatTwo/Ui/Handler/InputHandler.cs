@@ -63,10 +63,13 @@ public class InputHandler
             ? activeTab.CurrentChannel.TempChannel.ToChatType()
             : activeTab.CurrentChannel.Channel.ToChatType();
 
-        var isCommand = ChatInput.Trim().StartsWith('/');
+        var inputSpan = ChatInput.AsSpan().TrimStart();
+        var isCommand = inputSpan.Length > 0 && inputSpan[0] == '/';
+        string? command = null;
         if (isCommand)
         {
-            var command = ChatInput.Split(' ')[0];
+            var spaceIdx = ChatInput.IndexOf(' ');
+            command = spaceIdx >= 0 ? ChatInput[..spaceIdx] : ChatInput;
             if (Plugin.Commands.TextCommandChannels.TryGetValue(command, out var channel))
                 inputType = channel;
 
@@ -80,7 +83,7 @@ public class InputHandler
         if (!isCommand && Plugin.ExtraChat.ChannelOverride is var (_, overrideColour))
             inputColour = overrideColour;
 
-        if (isCommand && Plugin.ExtraChat.ChannelCommandColours.TryGetValue(ChatInput.Split(' ')[0], out var ecColour))
+        if (isCommand && command != null && Plugin.ExtraChat.ChannelCommandColours.TryGetValue(command, out var ecColour))
             inputColour = ecColour;
 
         var push = inputColour != null;

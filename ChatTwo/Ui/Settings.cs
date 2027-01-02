@@ -161,6 +161,7 @@ public sealed class SettingsWindow : Window
         var italicStateChanged = Mutable.ItalicEnabled != Plugin.Config.ItalicEnabled;
 
         Plugin.Config.UpdateFrom(Mutable, true);
+        Plugin.ChatLog.InvalidateStyleCache();
 
         // save after 60 frames have passed, which should hopefully not
         // commit any changes that cause a crash

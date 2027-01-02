@@ -317,7 +317,7 @@ public class Tab
     [NonSerialized] public long BottomPinnedSince;
     [NonSerialized] public long LastAutoLoadTime;
     [NonSerialized] public bool HasNewWhileScrolledUp;
-    [NonSerialized] public Dictionary<Guid, float> MessageHeights = new();
+    [NonSerialized] public TabLayoutCache LayoutCache = new();
 
     public bool Matches(Message message)
     {
@@ -368,7 +368,7 @@ public class Tab
     public void Clear()
     {
         Messages.Clear();
-        MessageHeights.Clear();
+        LayoutCache.Clear();
         HistoryExpanded = false;
         AnchorMessageId = null;
         BottomPinnedSince = 0;
@@ -378,7 +378,7 @@ public class Tab
     public void ResetHistoryState()
     {
         Messages.Clear();
-        MessageHeights.Clear();
+        LayoutCache.Clear();
         InitialLoadDone = false;
         IsLoadingHistory = false;
         HasOlderHistory = true;
@@ -395,7 +395,7 @@ public class Tab
         if (Messages.TrimToLatest(keep))
         {
             HasOlderHistory = true;
-            MessageHeights.Clear();
+            LayoutCache.Clear();
         }
         HistoryExpanded = false;
         AnchorMessageId = null;
@@ -439,6 +439,54 @@ public class Tab
         };
     }
 
+    public sealed class TabLayoutCache
+    {
+        public struct DisplayRow
+        {
+            public int MessageIndex;
+            public int RepeatCount;
+            public bool HasDivider;
+            public float BaseHeight;
+        }
+
+        public long MessagesVersion = -1;
+        public int MaxLines = -1;
+        public bool CollapseDuplicates;
+        public bool ShowDateDividers;
+        public float LastWidth = -1f;
+        public float LastDefaultRowHeight = -1f;
+        public float LastRowPaddingY = -1f;
+        public float LastDividerHeight = -1f;
+        public bool LastIsTable;
+        public bool PrefixDirty = true;
+
+        public readonly List<DisplayRow> Rows = [];
+        public readonly List<float> PrefixY = [];
+        public Dictionary<Guid, float> KnownHeights = [];
+
+        public void Clear()
+        {
+            MessagesVersion = -1;
+            PrefixDirty = true;
+            Rows.Clear();
+            PrefixY.Clear();
+            KnownHeights.Clear();
+        }
+
+        public void InvalidateHeights()
+        {
+            KnownHeights.Clear();
+            for (var i = 0; i < Rows.Count; i++)
+            {
+                var row = Rows[i];
+                row.BaseHeight = -1f;
+                Rows[i] = row;
+            }
+
+            PrefixDirty = true;
+        }
+    }
+
     /// <summary>
     /// MessageList provides an ordered list of messages with duplicate ID
     /// tracking, sorting and mutex protection.
@@ -449,6 +497,9 @@ public class Tab
 
         private readonly List<Message> Messages;
         private readonly HashSet<Guid> TrackedMessageIds;
+        private long _version;
+
+        public long Version => Volatile.Read(ref _version);
 
         public MessageList()
         {
@@ -566,11 +617,11 @@ public class Tab
 
         private void AddLocked(Message message)
         {
-            if (TrackedMessageIds.Contains(message.Id))
+            if (!TrackedMessageIds.Add(message.Id))
                 return;
 
             Messages.Add(message);
-            TrackedMessageIds.Add(message.Id);
+            Interlocked.Increment(ref _version);
         }
 
         public void Clear()
@@ -578,8 +629,12 @@ public class Tab
             LockSlim.Wait(-1);
             try
             {
+                if (Messages.Count == 0)
+                    return;
+
                 Messages.Clear();
                 TrackedMessageIds.Clear();
+                Interlocked.Increment(ref _version);
             }
             finally
             {
@@ -590,6 +645,7 @@ public class Tab
         private void SortLocked()
         {
             Messages.Sort((a, b) => a.Date.CompareTo(b.Date));
+            Interlocked.Increment(ref _version);
         }
 
         private bool PruneMaxLocked(int max)
@@ -602,6 +658,7 @@ public class Tab
                 TrackedMessageIds.Remove(Messages[i].Id);
 
             Messages.RemoveRange(0, removeCount);
+            Interlocked.Increment(ref _version);
             return true;
         }
 
@@ -627,12 +684,16 @@ public class Tab
         /// </summary>
         public RLockedMessageList GetReadOnly(int millisecondsTimeout = -1)
         {
-            LockSlim.Wait(millisecondsTimeout);
-            return new RLockedMessageList(LockSlim, Messages);
+            if (!LockSlim.Wait(millisecondsTimeout))
+                throw new ApplicationException("Timed out acquiring message list lock");
+
+            return new RLockedMessageList(LockSlim, Messages, Volatile.Read(ref _version));
         }
 
-        public class RLockedMessageList(SemaphoreSlim lockSlim, List<Message> messages) : IReadOnlyList<Message>, IDisposable
+        public readonly struct RLockedMessageList(SemaphoreSlim lockSlim, List<Message> messages, long version) : IReadOnlyList<Message>, IDisposable
         {
+            public long Version => version;
+
             public IEnumerator<Message> GetEnumerator()
             {
                 return messages.GetEnumerator();

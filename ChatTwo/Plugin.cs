@@ -348,6 +348,9 @@ public sealed class Plugin : IDalamudPlugin
         "ChatLogPanel_3",
     ];
 
+    private static uint _cachedTerritoryType = uint.MaxValue;
+    private static bool _cachedInKeyboundBrawler;
+
     private void FrameworkUpdate(IFramework framework)
     {
         if (DeferredSaveFrames >= 0 && DeferredSaveFrames-- == 0)
@@ -356,13 +359,27 @@ public sealed class Plugin : IDalamudPlugin
         if (!Config.HideChat)
             return;
 
-        foreach (var name in ChatAddonNames)
-            if (GameFunctions.GameFunctions.IsAddonInteractable(name))
-                GameFunctions.GameFunctions.SetAddonInteractable(name, false);
+        for (var i = 0; i < ChatAddonNames.Length; i++)
+            GameFunctions.GameFunctions.HideAddonIfVisible(ChatAddonNames[i]);
     }
 
     public static bool InBattle => Condition[ConditionFlag.InCombat];
     public static bool GposeActive => Condition[ConditionFlag.WatchingCutscene];
     public static bool CutsceneActive => Condition[ConditionFlag.OccupiedInCutSceneEvent] || Condition[ConditionFlag.WatchingCutscene78];
-    public static bool InKeyboundBrawler => Sheets.TerritorySheet.TryGetRow(ClientState.TerritoryType, out var territoryType) && territoryType.TerritoryIntendedUse.RowId == (uint)TerritoryIntendedUse.KeyboundBrawler;
+
+    public static bool InKeyboundBrawler
+    {
+        get
+        {
+            var territory = ClientState.TerritoryType;
+            if (territory != _cachedTerritoryType)
+            {
+                _cachedTerritoryType = territory;
+                _cachedInKeyboundBrawler = Sheets.TerritorySheet.TryGetRow(territory, out var territoryType)
+                                           && territoryType.TerritoryIntendedUse.RowId == (uint)TerritoryIntendedUse.KeyboundBrawler;
+            }
+
+            return _cachedInKeyboundBrawler;
+        }
+    }
 }

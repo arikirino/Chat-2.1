@@ -183,14 +183,13 @@ public class SeStringDebugger : Window
                 }
                 case RawPayload raw:
                 {
-                    var colorPayload = ColorPayload.From(raw.Data);
-                    if (colorPayload != null)
+                    if (ColorPayload.TryParse(raw.Data, out var enabled, out var color, out var unshifted))
                     {
                         RenderMetadataDictionary("Link ColorPayload", new Dictionary<string, string?>
                         {
-                            { "Unshifted", colorPayload.UnshiftedColor.ToString("X8") },
-                            { "Color", colorPayload.Color.ToString("X8") },
-                            { "Enabled?", colorPayload.Enabled.ToString() },
+                            { "Unshifted", unshifted.ToString("X8") },
+                            { "Color", color.ToString("X8") },
+                            { "Enabled?", enabled.ToString() },
                         });
                     }
                     else

@@ -13,8 +13,9 @@ public static class ColourUtil
     /// <remarks>RGBA input will drop alpha</remarks>
     public static Vector3 RgbaToVector3(uint rgba)
     {
+        const float inv255 = 1f / 255f;
         var (r, g, b, _) = RgbaToRgbaComponents(rgba);
-        return new Vector3((float) r / 255, (float) g / 255, (float) b / 255);
+        return new Vector3(r * inv255, g * inv255, b * inv255);
     }
 
     /// <summary>
@@ -27,8 +28,9 @@ public static class ColourUtil
         if (rgba == null)
             return null;
 
+        const float inv255 = 1f / 255f;
         var (r, g, b, a) = RgbaToRgbaComponents(rgba.Value);
-        return new Vector4((float)r / 255, (float)g / 255, (float)b / 255, (float)a / 255);
+        return new Vector4(r * inv255, g * inv255, b * inv255, a * inv255);
     }
 
     /// <summary>

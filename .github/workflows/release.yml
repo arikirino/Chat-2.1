@@ -91,6 +91,7 @@ jobs:
             LoadPriority        = $manifest.LoadPriority
             IconUrl             = $manifest.IconUrl
             Punchline           = $manifest.Punchline
+            Changelog           = $manifest.Changelog
             AcceptsFeedback     = $manifest.AcceptsFeedback
             IsHide              = $false
             IsTestingExclusive  = $false

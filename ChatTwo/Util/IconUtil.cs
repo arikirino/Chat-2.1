@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Dalamud.Interface.Textures;
 using SixLabors.ImageSharp;
 using SixLabors.ImageSharp.PixelFormats;
 
@@ -25,6 +26,13 @@ public readonly unsafe ref struct GfdFileView
         DirectLookup = true;
         for (var i = 0; i < entries.Length && DirectLookup; i++)
             DirectLookup &= i + 1 == entries[i].Id;
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="GfdFileView"/> struct with a pre-validated direct-lookup flag.</summary>
+    internal GfdFileView(ReadOnlySpan<byte> span, bool directLookup)
+    {
+        Span = span;
+        DirectLookup = directLookup;
     }
 
     /// <summary>Gets the header.</summary>
@@ -60,7 +68,7 @@ public readonly unsafe ref struct GfdFileView
         }
 
         var lo = 0;
-        var hi = entries.Length;
+        var hi = entries.Length - 1;
         while (lo <= hi)
         {
             var i = lo + ((hi - lo) >> 1);
@@ -70,7 +78,7 @@ public readonly unsafe ref struct GfdFileView
                 {
                     iconId = entries[i].Redirect;
                     lo = 0;
-                    hi = entries.Length;
+                    hi = entries.Length - 1;
                     continue;
                 }
 
@@ -140,14 +148,49 @@ public readonly unsafe ref struct GfdFileView
 public static class IconUtil
 {
     private static byte[]? GfdFile;
-    public static unsafe GfdFileView GfdFileView
+    private static bool GfdDirectLookup;
+    private static ISharedImmediateTexture? FontIconTexture;
+
+    private static unsafe void EnsureGfdLoaded()
+    {
+        if (GfdFile != null)
+            return;
+
+        var data = Plugin.DataManager.GetFile("common/font/gfdata.gfd")!.Data;
+        var span = new ReadOnlySpan<byte>(data);
+        if (span.Length < sizeof(GfdFileView.GfdHeader))
+            throw new InvalidDataException($"Not enough space for a {nameof(GfdFileView.GfdHeader)}");
+
+        ref readonly var header = ref MemoryMarshal.AsRef<GfdFileView.GfdHeader>(span);
+        if (span.Length < sizeof(GfdFileView.GfdHeader) + (header.Count * sizeof(GfdFileView.GfdEntry)))
+            throw new InvalidDataException($"Not enough space for all the {nameof(GfdFileView.GfdEntry)}");
+
+        var entries = MemoryMarshal.Cast<byte, GfdFileView.GfdEntry>(span[sizeof(GfdFileView.GfdHeader)..]);
+        var direct = true;
+        for (var i = 0; i < entries.Length; i++)
+        {
+            if (i + 1 != entries[i].Id)
+            {
+                direct = false;
+                break;
+            }
+        }
+
+        GfdDirectLookup = direct;
+        GfdFile = data;
+    }
+
+    public static GfdFileView GfdFileView
     {
         get
         {
-            GfdFile ??= Plugin.DataManager.GetFile("common/font/gfdata.gfd")!.Data;
-            return new GfdFileView(new ReadOnlySpan<byte>(Unsafe.AsPointer(ref GfdFile[0]), GfdFile.Length));
+            EnsureGfdLoaded();
+            return new GfdFileView(GfdFile, GfdDirectLookup);
         }
     }
+
+    public static ISharedImmediateTexture GetFontIconTexture()
+        => FontIconTexture ??= Plugin.TextureProvider.GetFromGame("common/font/fonticon_ps5.tex");
 
     public static byte[] ImageToRaw(this Image<Rgba32> image)
     {

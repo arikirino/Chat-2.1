@@ -1,6 +1,5 @@
 ﻿using System.Diagnostics;
 using System.Globalization;
-using System.Runtime.InteropServices;
 using System.Text;
 using Dalamud.Game;
 using Dalamud.Utility;
@@ -219,49 +218,65 @@ public static class AutoTranslate
             .ToList();
     }
 
-    [DllImport("msvcrt.dll", CallingConvention = CallingConvention.Cdecl)]
-    private static extern int memcmp(byte[] b1, byte[] b2, nuint count);
-
     public static void ReplaceWithPayload(ref byte[] bytes)
     {
-        var search = "<at:"u8.ToArray();
+        ReadOnlySpan<byte> search = "<at:"u8;
         if (bytes.Length <= search.Length)
+            return;
+
+        // Fast exit when there are no auto-translate markers at all
+        var firstIdx = bytes.AsSpan().IndexOf(search);
+        if (firstIdx < 0)
             return;
 
         // populate the list of valid entries
         if (ValidEntries.Count == 0)
             AllEntries();
 
-        var start = -1;
-        for (var i = 0; i < bytes.Length; i++)
+        var output = new List<byte>(bytes.Length);
+        var pos = 0;
+        var searchPos = firstIdx;
+
+        while (searchPos >= 0)
         {
-            if (start != -1)
+            var closeIdx = Array.IndexOf(bytes, (byte)'>', searchPos + search.Length);
+            if (closeIdx < 0)
+                break;
+
+            var tagSpan = bytes.AsSpan(searchPos + search.Length, closeIdx - (searchPos + search.Length));
+            var commaIdx = tagSpan.IndexOf((byte)',');
+            if (commaIdx > 0
+                && System.Buffers.Text.Utf8Parser.TryParse(tagSpan[..commaIdx], out uint group, out var gConsumed) && gConsumed == commaIdx
+                && System.Buffers.Text.Utf8Parser.TryParse(tagSpan[(commaIdx + 1)..], out uint key, out var kConsumed) && kConsumed == tagSpan.Length - commaIdx - 1)
             {
-                if (bytes[i] != '>')
-                    continue;
+                // Copy bytes preceding this tag
+                if (searchPos > pos)
+                    output.AddRange(bytes.AsSpan(pos, searchPos - pos));
 
-                var tag = Encoding.UTF8.GetString(bytes[start..(i + 1)]);
-                var parts = tag[4..^1].Split(',', 2);
-                if (parts.Length == 2 && uint.TryParse(parts[0], out var group) && uint.TryParse(parts[1], out var key))
-                {
-                    var payload = ValidEntries.Contains((group, key)) ? CreateFixedTranslation(group, key) : [];
+                if (ValidEntries.Contains((group, key)))
+                    output.AddRange(CreateFixedTranslation(group, key));
 
-                    var oldBytes = bytes.ToArray();
-                    var lengthDiff = payload.Length - (i - start);
-                    bytes = new byte[oldBytes.Length + lengthDiff];
-                    Array.Copy(oldBytes, bytes, start);
-                    Array.Copy(payload, 0, bytes, start, payload.Length);
-                    Array.Copy(oldBytes, i + 1, bytes, start + payload.Length, oldBytes.Length - (i + 1));
-
-                    i += lengthDiff;
-                }
-
-                start = -1;
+                pos = closeIdx + 1;
+                searchPos = pos < bytes.Length ? bytes.AsSpan(pos).IndexOf(search) : -1;
+                if (searchPos >= 0)
+                    searchPos += pos;
             }
-
-            if (i + search.Length < bytes.Length && memcmp(bytes[i..], search, (nuint) search.Length) == 0)
-                start = i;
+            else
+            {
+                var nextStart = searchPos + search.Length;
+                searchPos = nextStart < bytes.Length ? bytes.AsSpan(nextStart).IndexOf(search) : -1;
+                if (searchPos >= 0)
+                    searchPos += nextStart;
+            }
         }
+
+        if (pos == 0)
+            return;
+
+        if (pos < bytes.Length)
+            output.AddRange(bytes.AsSpan(pos));
+
+        bytes = output.ToArray();
     }
 
     public static bool StartsWithCommand(ref byte[] bytes)

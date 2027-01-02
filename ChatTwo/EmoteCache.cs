@@ -13,14 +13,14 @@ namespace ChatTwo;
 
 public static class EmoteCache
 {
-    private static readonly string[] NotWorking =
-    [
+    private static readonly HashSet<string> NotWorking = new(StringComparer.Ordinal)
+    {
         ":tf:", "(ditto)", "c!", "h!", "l!", "M&Mjc", "LUL3D", "p!",
         "POLICE2", "r!", "Pussy", "s!", "v!", "w!", "x0r6ztGiggle",
         "z!", "xar2EDM", "iron95Pls", "Clap2", "AlienPls3", "Life",
         "peepoPogClimbingTreeHard4House", "monkaGIGAftRobertDowneyJr",
         "DogLookingSussyAndCold", "DICKS"
-    ];
+    };
 
     private const string BetterTTV = "https://api.betterttv.net/3";
     private const string GlobalEmotes = $"{BetterTTV}/cached/emotes/global";
@@ -49,8 +49,9 @@ public static class EmoteCache
     // All of this data is uninitalized while State is not `LoadingState.Done`
     public static LoadingState State = LoadingState.Unloaded;
 
-    private static readonly Dictionary<string, Emote> Cache = new();
-    private static readonly Dictionary<string, EmoteBase> EmoteImages = new();
+    private static readonly Dictionary<string, Emote> Cache = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, Emote>.AlternateLookup<ReadOnlySpan<char>> CacheSpanLookup = Cache.GetAlternateLookup<ReadOnlySpan<char>>();
+    private static readonly Dictionary<string, EmoteBase> EmoteImages = new(StringComparer.Ordinal);
 
     public static string[] SortedCodeArray = [];
 
@@ -70,7 +71,6 @@ public static class EmoteCache
                     Cache.TryAdd(emote.Code, emote);
 
             var jsonString = await File.ReadAllTextAsync(Path.Combine(Plugin.Interface.AssemblyLocation.Directory!.FullName, "SharedEmoteList.json"));
-            Plugin.Log.Information(jsonString);
             foreach (var emote in JsonSerializer.Deserialize<Emote[]>(jsonString)!)
                 if (!NotWorking.Contains(emote.Code))
                     Cache.TryAdd(emote.Code, emote);
@@ -92,7 +92,12 @@ public static class EmoteCache
 
     public static bool Exists(string code)
     {
-        return State is LoadingState.Done && SortedCodeArray.Contains(code);
+        return State is LoadingState.Done && Cache.ContainsKey(code);
+    }
+
+    public static bool Exists(ReadOnlySpan<char> code)
+    {
+        return State is LoadingState.Done && CacheSpanLookup.ContainsKey(code);
     }
 
     public static EmoteBase? GetEmote(string code)
@@ -183,6 +188,7 @@ public static class EmoteCache
                     return;
 
                 Texture = await Plugin.TextureProvider.CreateFromImageAsync(image);
+                RawData = [];
                 IsLoaded = true;
             }
             catch (Exception ex)
@@ -257,7 +263,8 @@ public static class EmoteCache
                 if (img.Frames.Count == 0)
                     return;
 
-                var frames = new List<(IDalamudTextureWrap Tex, float Delay)>();
+                var frames = new List<(IDalamudTextureWrap Tex, float Delay)>(img.Frames.Count);
+                byte[]? buffer = null;
                 foreach (var frame in img.Frames)
                 {
                     var delay = frame.Metadata.GetGifMetadata().FrameDelay / 100f;
@@ -266,13 +273,17 @@ public static class EmoteCache
                     if (delay < 0.02f)
                         delay = 0.1f;
 
-                    var buffer = new byte[4 * frame.Width * frame.Height];
+                    var needed = 4 * frame.Width * frame.Height;
+                    if (buffer == null || buffer.Length != needed)
+                        buffer = new byte[needed];
+
                     frame.CopyPixelDataTo(buffer);
                     var tex = await Plugin.TextureProvider.CreateFromRawAsync(RawImageSpecification.Rgba32(frame.Width, frame.Height), buffer);
                     frames.Add((tex, delay));
                 }
 
                 Frames = frames;
+                RawData = [];
                 IsLoaded = true;
             }
             catch (Exception ex)

@@ -1,7 +1,7 @@
 <Project Sdk="Dalamud.NET.Sdk/15.0.0">
     <PropertyGroup>
         <AssemblyName>Chat21</AssemblyName>
-        <Version>1.45.1</Version>
+        <Version>1.46.0</Version>
         <ImplicitUsings>enable</ImplicitUsings>
     </PropertyGroup>
 

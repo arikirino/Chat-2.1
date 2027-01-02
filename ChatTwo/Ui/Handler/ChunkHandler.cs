@@ -17,22 +17,23 @@ public class ChunkHandler
         Plugin = plugin;
     }
 
-    public void DrawChunks(IReadOnlyList<Chunk> chunks, bool wrap = true, PayloadHandler? handler = null, float lineWidth = 0f)
+    public void DrawChunks(IReadOnlyList<Chunk> chunks, bool wrap = true, PayloadHandler? handler = null, float lineWidth = 0f, bool pushItemSpacing = true)
     {
-        using var style = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, Vector2.Zero);
+        using var style = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, Vector2.Zero, pushItemSpacing);
 
         for (var i = 0; i < chunks.Count; i++)
         {
-            if (chunks[i] is TextChunk text && string.IsNullOrEmpty(text.Content))
+            var chunk = chunks[i];
+            if (chunk is TextChunk text && string.IsNullOrEmpty(text.Content))
                 continue;
 
-            DrawChunk(chunks[i], wrap, handler, lineWidth);
+            DrawChunk(chunk, wrap, handler, lineWidth);
 
             if (i < chunks.Count - 1)
             {
                 ImGui.SameLine();
             }
-            else if (chunks[i].Link is EmotePayload && Plugin.Config.ShowEmotes)
+            else if (chunk.Link is EmotePayload && Plugin.Config.ShowEmotes)
             {
                 // Emote payloads seem to not automatically put newlines, which
                 // is an issue when modern mode is disabled.
@@ -48,17 +49,18 @@ public class ChunkHandler
         if (!IconUtil.GfdFileView.TryGetEntry((uint) icon.Icon, out var entry))
             return;
 
-        var iconTexture = Plugin.TextureProvider.GetFromGame("common/font/fonticon_ps5.tex").GetWrapOrDefault();
+        var iconTexture = IconUtil.GetFontIconTexture().GetWrapOrDefault();
         if (iconTexture == null)
             return;
 
-        var texSize = new Vector2(iconTexture.Width, iconTexture.Height);
+        var invTexW = 2f / iconTexture.Width;
+        var invTexH = 2f / iconTexture.Height;
 
-        var sizeRatio = FontManager.GetFontSize() / entry.Height;
-        var size = new Vector2(entry.Width, entry.Height) * sizeRatio * ImGuiHelpers.GlobalScale;
+        var sizeRatio = FontManager.GetFontSize() / entry.Height * ImGuiHelpers.GlobalScale;
+        var size = new Vector2(entry.Width * sizeRatio, entry.Height * sizeRatio);
 
-        var uv0 = new Vector2(entry.Left, entry.Top + 170) * 2 / texSize;
-        var uv1 = new Vector2(entry.Left + entry.Width, entry.Top + entry.Height + 170) * 2 / texSize;
+        var uv0 = new Vector2(entry.Left * invTexW, (entry.Top + 170) * invTexH);
+        var uv1 = new Vector2((entry.Left + entry.Width) * invTexW, (entry.Top + entry.Height + 170) * invTexH);
 
         ImGui.Image(iconTexture.Handle, size, uv0, uv1);
         ImGuiUtil.PostPayload(chunk, handler);
@@ -100,22 +102,41 @@ public class ChunkHandler
             }
         }
 
-        var color = text.Color;
-        if (color == null && text.FallbackColor != null)
+        uint abgrColor = 0;
+        var hasColor = false;
+        if (text.Foreground.HasValue)
+        {
+            abgrColor = ColourUtil.RgbaToAbgr(text.Foreground.Value);
+            hasColor = true;
+        }
+        else if (text.Color.HasValue)
+        {
+            abgrColor = ColourUtil.Vector4ToAbgr(text.Color.Value);
+            hasColor = true;
+        }
+        else if (text.FallbackColor.HasValue)
         {
             var type = text.FallbackColor.Value;
-            color = Plugin.Config.ChatColours.TryGetValue(type, out var col)
-                ? ColourUtil.RgbaToVector4(col)
-                : ColourUtil.RgbaToVector4(type.DefaultColor());
+            var rgba = Plugin.Config.ChatColours.TryGetValue(type, out var col)
+                ? col
+                : type.DefaultColor();
+            if (rgba.HasValue)
+            {
+                abgrColor = ColourUtil.RgbaToAbgr(rgba.Value);
+                hasColor = true;
+            }
         }
 
-        using var pushedColor = ImRaii.PushColor(ImGuiCol.Text, color);
+        using var pushedColor = ImRaii.PushColor(ImGuiCol.Text, abgrColor, hasColor);
 
-        var disposableFont = Plugin.Config.FontsEnabled && Plugin.FontManager.ItalicFont != null
-            ? Plugin.FontManager.ItalicFont
-            : Plugin.FontManager.AxisItalic;
+        Dalamud.Interface.ManagedFontAtlas.IFontHandle? italicFont = null;
         if (text.Italic)
-            disposableFont.Push();
+        {
+            italicFont = Plugin.Config.FontsEnabled && Plugin.FontManager.ItalicFont != null
+                ? Plugin.FontManager.ItalicFont
+                : Plugin.FontManager.AxisItalic;
+            italicFont.Push();
+        }
 
         // Check for contains here as sometimes there are multiple
         // TextChunks with the same PlayerPayload but only one has the name.
@@ -126,17 +147,23 @@ public class ChunkHandler
         // but old ones may still be null.
         // ReSharper disable once NullCoalescingConditionIsAlwaysNotNullAccordingToAPIContract
         var content = text.Content ?? "";
+        var modified = false;
         if (PlayerUtil.ScreenshotMode)
         {
+            var original = content;
             if (chunk.Link is PlayerPayload playerPayload)
                 content = PlayerUtil.HidePlayerInString(content, playerPayload.PlayerName, playerPayload.World.RowId);
             else if (Plugin.PlayerState.IsLoaded)
                 content = PlayerUtil.HidePlayerInString(content, Plugin.PlayerState.CharacterName, Plugin.PlayerState.HomeWorld.RowId);
+            modified = !ReferenceEquals(content, original);
         }
 
         if (wrap)
         {
-            ImGuiUtil.WrapText(content, chunk, handler, Plugin.DefaultText, lineWidth);
+            if (modified)
+                ImGuiUtil.WrapText(content, chunk, handler, Plugin.DefaultText, lineWidth);
+            else
+                ImGuiUtil.WrapUtf8(text.GetUtf8Bytes(), chunk, handler, Plugin.DefaultText, lineWidth);
         }
         else
         {
@@ -144,7 +171,6 @@ public class ChunkHandler
             ImGuiUtil.PostPayload(chunk, handler);
         }
 
-        if (text.Italic)
-            disposableFont.Pop();
+        italicFont?.Pop();
     }
 }

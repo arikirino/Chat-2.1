@@ -35,9 +35,12 @@ public class MessageManager : IAsyncDisposable
     // be consumed in a separate thread and perform more processing (emotes,
     // URLs) as well as inserting the message into the database.
     private Queue<PendingMessage> PendingSync { get; } = [];
+    private PendingMessage? LastPendingSync;
     private ConcurrentQueue<PendingMessage> PendingAsync { get; } = [];
+    private readonly AutoResetEvent PendingAsyncSignal = new(false);
     private readonly Thread PendingMessageThread;
     private readonly CancellationTokenSource PendingThreadCancellationToken = new();
+    private ulong LastGlobalParamRefreshFrame = ulong.MaxValue;
 
     private Hook<RaptureLogModule.Delegates.AddMsgSourceEntry>? ContentIdResolverHook { get; init; }
 
@@ -96,6 +99,7 @@ public class MessageManager : IAsyncDisposable
         Plugin.ChatGui.ChatMessageUnhandled -= ChatMessage;
 
         await PendingThreadCancellationToken.CancelAsync();
+        PendingAsyncSignal.Set();
         var timeout = 10_000; // 10s
         while (timeout > 0)
         {
@@ -107,6 +111,7 @@ public class MessageManager : IAsyncDisposable
             Plugin.Log.Debug("Sleeping because PendingMessageThread thread still alive");
         }
 
+        PendingAsyncSignal.Dispose();
         Store.Dispose();
     }
 
@@ -126,29 +131,65 @@ public class MessageManager : IAsyncDisposable
         if (contentId != 0)
             LastContentId = contentId;
 
-        // Drain the PendingSync queue into the PendingAsync queue.
+        if (PendingSync.Count == 0)
+            return;
+
+        // Drain the PendingSync queue into the PendingAsync queue and wake the worker once.
         while (PendingSync.TryDequeue(out var pending))
             PendingAsync.Enqueue(pending);
+        LastPendingSync = null;
+        PendingAsyncSignal.Set();
     }
 
     private void ProcessPendingMessages(CancellationToken token)
     {
+        var batch = new List<PendingMessage>(32);
+        var toPersist = new List<Message>(32);
+
         while (!token.IsCancellationRequested)
         {
-            if (PendingAsync.TryDequeue(out var pendingMessage))
+            if (PendingAsync.IsEmpty)
+            {
+                PendingAsyncSignal.WaitOne(250);
+                continue;
+            }
+
+            batch.Clear();
+            while (batch.Count < 64 && PendingAsync.TryDequeue(out var pending))
+                batch.Add(pending);
+
+            if (batch.Count == 0)
+                continue;
+
+            toPersist.Clear();
+            for (var i = 0; i < batch.Count; i++)
             {
                 try
                 {
-                    ProcessMessage(pendingMessage);
+                    var message = BuildMessage(batch[i]);
+                    var isBattle = message.Code.IsBattle();
+                    var isCraftOrGather = message.Code.IsCraftOrGather();
+                    if ((!isBattle && !isCraftOrGather) || (isBattle && Plugin.Config.DatabaseBattleMessages) || (isCraftOrGather && Plugin.Config.DatabaseGatherCraftMessages))
+                        toPersist.Add(message);
+
+                    DispatchMessageToTabs(message);
                 }
                 catch (Exception ex)
                 {
                     Plugin.Log.Error(ex, "Error processing pending message");
                 }
             }
-            else
+
+            if (toPersist.Count > 0)
             {
-                Thread.Sleep(1);
+                try
+                {
+                    Store.UpsertMessages(toPersist);
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.Error(ex, "Error persisting message batch to database");
+                }
             }
         }
     }
@@ -339,13 +380,19 @@ public class MessageManager : IAsyncDisposable
             Content = message.Message,
         };
 
-        // Update colour codes.
-        GlobalParametersCache.Refresh();
+        // Update colour codes at most once per rendered frame to avoid redundant copies during message bursts.
+        var frameCount = Plugin.Interface.UiBuilder.FrameCount;
+        if (LastGlobalParamRefreshFrame != frameCount)
+        {
+            LastGlobalParamRefreshFrame = frameCount;
+            GlobalParametersCache.Refresh();
+        }
 
         // We delay messages to be handed off to the async processing thread
         // in the next tick, otherwise we can't get the content ID from the hook
         // below.
         PendingSync.Enqueue(pendingMessage);
+        LastPendingSync = pendingMessage;
     }
 
     // This hook is called immediately after receiving a message with the
@@ -357,11 +404,11 @@ public class MessageManager : IAsyncDisposable
         try
         {
             ContentIdResolverHook?.Original(agent, contentId, accountId, messageIndex, worldId, chatType);
-            if (PendingSync.Count == 0)
+            if (LastPendingSync == null)
                 return;
 
-            PendingSync.Last().ContentId = contentId;
-            PendingSync.Last().AccountId = accountId;
+            LastPendingSync.ContentId = contentId;
+            LastPendingSync.AccountId = accountId;
         }
         catch (Exception ex)
         {
@@ -369,7 +416,7 @@ public class MessageManager : IAsyncDisposable
         }
     }
 
-    private void ProcessMessage(PendingMessage pendingMessage)
+    private Message BuildMessage(PendingMessage pendingMessage)
     {
         var chatCode = new ChatCode(pendingMessage.LogKind, pendingMessage.SourceKind, pendingMessage.TargetKind);
 
@@ -386,19 +433,18 @@ public class MessageManager : IAsyncDisposable
         }
 
         var contentChunks = ChunkUtil.ToChunks(pendingMessage.Content, ChunkSource.Content, chatCode.Type).ToList();
-        var message = new Message(CurrentContentId, pendingMessage.ContentId, pendingMessage.AccountId, chatCode, senderChunks, contentChunks, pendingMessage.Sender, pendingMessage.Content);
+        return new Message(CurrentContentId, pendingMessage.ContentId, pendingMessage.AccountId, chatCode, senderChunks, contentChunks, pendingMessage.Sender, pendingMessage.Content);
+    }
 
-        var isBattle = message.Code.IsBattle();
-        var isCraftOrGather = message.Code.IsCraftOrGather();
-        if ((!isBattle && !isCraftOrGather) || (isBattle && Plugin.Config.DatabaseBattleMessages) || (isCraftOrGather && Plugin.Config.DatabaseGatherCraftMessages))
-            Store.UpsertMessage(message);
+    private void DispatchMessageToTabs(Message message)
+    {
+        var currentTab = Plugin.CurrentTab;
+        var currentTabId = currentTab.Identifier;
+        var currentMatches = currentTab.Matches(message);
 
-        var currentTabId = Plugin.CurrentTab.Identifier;
-        var currentMatches = Plugin.CurrentTab.Matches(message);
-        foreach (var tab in Plugin.AllTabs)
+        void Dispatch(Tab tab)
         {
-            var unread = !(tab.UnreadMode == UnreadMode.Unseen && Plugin.CurrentTab != tab && currentMatches);
-
+            var unread = !(tab.UnreadMode == UnreadMode.Unseen && currentTab != tab && currentMatches);
             if (tab.Matches(message))
             {
                 tab.AddMessage(message, unread);
@@ -407,6 +453,14 @@ public class MessageManager : IAsyncDisposable
                     Plugin.ServerCore.SendNewMessage(message);
             }
         }
+
+        var configTabs = Plugin.Config.Tabs;
+        for (var i = 0; i < configTabs.Count; i++)
+            Dispatch(configTabs[i]);
+        for (var i = 0; i < Plugin.CwlsTabs.Length; i++)
+            Dispatch(Plugin.CwlsTabs[i]);
+        for (var i = 0; i < Plugin.LsTabs.Length; i++)
+            Dispatch(Plugin.LsTabs[i]);
     }
 
     public class NameFormatting

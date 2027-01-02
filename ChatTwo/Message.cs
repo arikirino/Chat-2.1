@@ -1,9 +1,9 @@
-using System.Text;
+using System.Globalization;
+using System.Text.RegularExpressions;
 using ChatTwo.Code;
 using ChatTwo.Util;
 using Dalamud.Game.Text.SeStringHandling;
 using Dalamud.Game.Text.SeStringHandling.Payloads;
-using System.Text.RegularExpressions;
 using ChatTwo.GameFunctions.Types;
 using Dalamud.Game.Text;
 using Dalamud.Utility;
@@ -13,12 +13,16 @@ namespace ChatTwo;
 
 public partial class Message
 {
+    private static readonly CultureInfo Culture24H = CultureInfo.GetCultureInfo("de-DE");
+
     public Guid Id { get; } = Guid.NewGuid();
     public ulong Receiver { get; }
     public ulong ContentId { get; set; }
     public ulong AccountId { get; set; } // 0 if not set
 
     public DateTimeOffset Date { get; }
+    public DateTime LocalDateTime { get; }
+    public DateTime LocalDate => LocalDateTime.Date;
     public ChatCode Code { get; }
     public List<Chunk> Sender { get; }
     public List<Chunk> Content { get; private set; }
@@ -32,6 +36,25 @@ public partial class Message
     // Not stored in the database:
     public int Hash { get; }
 
+    private string? _timestamp12H;
+    private string? _timestamp24H;
+    private string? _timestampBracket12H;
+    private string? _timestampBracket24H;
+    private string? _fullTimestamp;
+
+    public string GetTimestamp(bool use24Hour)
+        => use24Hour
+            ? _timestamp24H ??= LocalDateTime.ToString("t", Culture24H)
+            : _timestamp12H ??= LocalDateTime.ToString("t");
+
+    public string GetBracketedTimestamp(bool use24Hour)
+        => use24Hour
+            ? _timestampBracket24H ??= $"[{GetTimestamp(true)}] "
+            : _timestampBracket12H ??= $"[{GetTimestamp(false)}] ";
+
+    public string GetFullTimestamp()
+        => _fullTimestamp ??= LocalDateTime.ToString("F");
+
     public Message(ulong receiver, ulong contentId, ulong accountId, ChatCode code, List<Chunk> sender, List<Chunk> content, SeString senderSource, SeString contentSource)
     {
         var extraChatChannel = ExtractExtraChatChannel(contentSource);
@@ -39,6 +62,7 @@ public partial class Message
         ContentId = contentId;
         AccountId = accountId;
         Date = DateTimeOffset.UtcNow;
+        LocalDateTime = Date.LocalDateTime;
         Code = code;
         Sender = sender;
         Content = CheckMessageContent(content, extraChatChannel);
@@ -48,8 +72,10 @@ public partial class Message
         ExtraChatChannel = extraChatChannel;
         Hash = GenerateHash();
 
-        foreach (var chunk in sender.Concat(content))
-            chunk.Message = this;
+        for (var i = 0; i < sender.Count; i++)
+            sender[i].Message = this;
+        for (var i = 0; i < Content.Count; i++)
+            Content[i].Message = this;
     }
 
     public Message(Guid id, ulong receiver, ulong contentId, DateTimeOffset date, ChatCode code, List<Chunk> sender, List<Chunk> content, SeString senderSource, SeString contentSource, Guid extraChatChannel)
@@ -58,6 +84,7 @@ public partial class Message
         Receiver = receiver;
         ContentId = contentId;
         Date = date;
+        LocalDateTime = date.LocalDateTime;
         Code = code;
         Sender = sender;
         // Don't call ReplaceContentURLs here since we're loading the message
@@ -69,8 +96,10 @@ public partial class Message
         ExtraChatChannel = extraChatChannel;
         Hash = GenerateHash();
 
-        foreach (var chunk in sender.Concat(content))
-            chunk.Message = this;
+        for (var i = 0; i < sender.Count; i++)
+            sender[i].Message = this;
+        for (var i = 0; i < content.Count; i++)
+            content[i].Message = this;
     }
 
     public static Message FakeMessage(List<Chunk> content, ChatCode code)
@@ -100,19 +129,42 @@ public partial class Message
 
     private int GenerateHash()
     {
-        var hash = SortCodeV2.GetHashCode()
-                   ^ ExtraChatChannel.GetHashCode()
-                   ^ string.Join("", Sender.Select(c => c.StringValue())).GetHashCode()
-                   ^ string.Join("", Content.Select(c => c.StringValue())).GetHashCode();
+        var hc = new HashCode();
+        hc.Add(SortCodeV2);
+        hc.Add(ExtraChatChannel);
 
-        if (Plugin.Config.CollapseKeepUniqueLinks)
+        for (var i = 0; i < Sender.Count; i++)
         {
-            // Hash the link too for something like DeathRecap where the message is the same
-            // but the link is different
-            hash ^= string.Join("", Content.Select(c => c.Link?.GetHashCode())).GetHashCode();
+            switch (Sender[i])
+            {
+                case TextChunk text:
+                    hc.Add(text.Content);
+                    break;
+                case IconChunk icon:
+                    hc.Add((int)icon.Icon);
+                    break;
+            }
         }
 
-        return hash;
+        var keepLinks = Plugin.Config.CollapseKeepUniqueLinks;
+        for (var i = 0; i < Content.Count; i++)
+        {
+            var chunk = Content[i];
+            switch (chunk)
+            {
+                case TextChunk text:
+                    hc.Add(text.Content);
+                    break;
+                case IconChunk icon:
+                    hc.Add((int)icon.Icon);
+                    break;
+            }
+
+            if (keepLinks && chunk.Link != null)
+                hc.Add(chunk.Link.GetHashCode());
+        }
+
+        return hc.ToHashCode();
     }
 
     private static Guid ExtractExtraChatChannel(SeString contentSource)
@@ -123,8 +175,8 @@ public partial class Message
             var data = raw.Data;
             try
             {
-                if (data[1] == 0x27 && data[2] == 18 && data[3] == 0x20)
-                    return new Guid(data[4..^1]);
+                if (data.Length >= 20 && data[1] == 0x27 && data[2] == 18 && data[3] == 0x20)
+                    return new Guid(data.AsSpan(4, 16));
             }
             catch (ArgumentException ex)
             {
@@ -139,91 +191,152 @@ public partial class Message
 
     private List<Chunk> CheckMessageContent(List<Chunk> oldChunks, Guid extraChatChannel)
     {
-        var newChunks = new List<Chunk>();
+        var checkForEmotes = (Code.IsPlayerMessage() || extraChatChannel != Guid.Empty) && Plugin.Config.ShowEmotes && EmoteCache.State == EmoteCache.LoadingState.Done;
+
+        // Fast check: if nothing needs splitting, return oldChunks directly with zero extra allocations.
+        List<Chunk>? newChunks = null;
+
+        void EnsureList(int upToIndex)
+        {
+            if (newChunks != null)
+                return;
+
+            newChunks = new List<Chunk>(oldChunks.Count + 4);
+            for (var k = 0; k < upToIndex; k++)
+                newChunks.Add(oldChunks[k]);
+        }
+
         void AddChunkWithMessage(TextChunk chunk)
         {
             if (string.IsNullOrEmpty(chunk.Content))
                 return;
 
             chunk.Message = this;
-            newChunks.Add(chunk);
+            newChunks!.Add(chunk);
         }
 
         var nextIsAutoTranslate = false;
-        var checkForEmotes = (Code.IsPlayerMessage() || extraChatChannel != Guid.Empty) && Plugin.Config.ShowEmotes;
-        foreach (var chunk in oldChunks)
+        for (var ci = 0; ci < oldChunks.Count; ci++)
         {
-            // Use as is if it's not a text chunk, it already has a payload, or is auto translate
+            var chunk = oldChunks[ci];
             if (chunk is not TextChunk text || chunk.Link != null || nextIsAutoTranslate)
             {
                 nextIsAutoTranslate = chunk is IconChunk { Icon: BitmapFontIcon.AutoTranslateBegin };
-
-                // No need to call AddChunkWithMessage here since the chunk
-                // already has the Message field set.
-                newChunks.Add(chunk);
+                newChunks?.Add(chunk);
                 continue;
             }
 
-            var wordBuilder = new StringBuilder();
-            var sentenceBuilder = new StringBuilder();
-            foreach (var token in Tokenizer.PrecedenceBasedRegexTokenizer.Tokenize(text.Content))
+            var content = text.Content;
+            if (string.IsNullOrEmpty(content))
             {
-                if (token.TokenType == Tokenizer.TokenType.StringValue)
+                newChunks?.Add(chunk);
+                continue;
+            }
+
+            var span = content.AsSpan();
+            var checkUrl = Tokenizer.MightContainUrl(span);
+            if (!checkForEmotes && !checkUrl)
+            {
+                newChunks?.Add(chunk);
+                continue;
+            }
+
+            // Collect URL matches only when needed (ValueMatch is a zero-allocation struct)
+            List<(int Start, int Length)>? urlRanges = null;
+            if (checkUrl)
+            {
+                foreach (var match in Tokenizer.UrlRegex().EnumerateMatches(span))
                 {
-                    wordBuilder.Append(token.Value);
-                    continue;
+                    urlRanges ??= new List<(int, int)>(2);
+                    urlRanges.Add((match.Index, match.Length));
                 }
+            }
 
-                var word = wordBuilder.ToString();
-                wordBuilder.Clear();
+            if (!checkForEmotes && urlRanges == null)
+            {
+                newChunks?.Add(chunk);
+                continue;
+            }
 
+            var chunkModified = false;
+            var sentenceStart = 0;
+            var urlIdx = 0;
+            var pos = 0;
+            var len = span.Length;
 
-                var wordUsed = false;
-                var tokenUsed = false;
+            while (pos < len)
+            {
+                // Advance past any URL ranges already behind pos
+                while (urlRanges != null && urlIdx < urlRanges.Count && urlRanges[urlIdx].Start < pos)
+                    urlIdx++;
 
-                if (checkForEmotes && EmoteCache.Exists(word) && !Plugin.Config.BlockedEmotes.Contains(word))
+                if (urlRanges != null && urlIdx < urlRanges.Count && urlRanges[urlIdx].Start == pos)
                 {
-                    // Add the previous sentence before adding the emote
-                    AddChunkWithMessage(text.NewWithStyle(chunk, sentenceBuilder.ToString()));
-                    AddChunkWithMessage(new TextChunk(chunk.Source, EmotePayload.ResolveEmote(word), word) { FallbackColor = text.FallbackColor });
+                    var (uStart, uLen) = urlRanges[urlIdx++];
+                    EnsureList(ci);
+                    chunkModified = true;
 
-                    wordUsed = true;
-                    sentenceBuilder.Clear();
-                }
+                    if (uStart > sentenceStart)
+                        AddChunkWithMessage(text.NewWithStyle(chunk.Source, chunk.Link, content.Substring(sentenceStart, uStart - sentenceStart)));
 
-                if (token.TokenType == Tokenizer.TokenType.UrlString)
-                {
-                    // Add the previous sentence before adding the url
-                    AddChunkWithMessage(text.NewWithStyle(chunk.Source, chunk.Link, sentenceBuilder.Append(!wordUsed ? word : "").ToString()));
+                    var urlStr = content.Substring(uStart, uLen);
                     try
                     {
-                        AddChunkWithMessage(text.NewWithStyle(chunk.Source, UriPayload.ResolveUri(token.Value), token.Value));
+                        AddChunkWithMessage(text.NewWithStyle(chunk.Source, UriPayload.ResolveUri(urlStr), urlStr));
                     }
                     catch (UriFormatException)
                     {
-                        AddChunkWithMessage(text.NewWithStyle(chunk.Source, chunk.Link, token.Value));
-                        Plugin.Log.Debug($"Invalid URL accepted by Regex but failed URI parsing: '{token.Value}'");
+                        AddChunkWithMessage(text.NewWithStyle(chunk.Source, chunk.Link, urlStr));
+                        Plugin.Log.Debug($"Invalid URL accepted by Regex but failed URI parsing: '{urlStr}'");
                     }
 
-                    wordUsed = true;
-                    tokenUsed = true;
-                    sentenceBuilder.Clear();
-                }
-
-                // Append match if we haven't reached end of string yet
-                if (token.TokenType != Tokenizer.TokenType.SequenceTerminator)
-                {
-                    sentenceBuilder.Append(!wordUsed ? word : "");
-                    sentenceBuilder.Append(!tokenUsed ? token.Value : "");
+                    pos = uStart + uLen;
+                    sentenceStart = pos;
                     continue;
                 }
 
-                // End of string reached, we add our leftover
-                AddChunkWithMessage(text.NewWithStyle(chunk, sentenceBuilder.Append(!wordUsed ? word : "").ToString()));
+                if (checkForEmotes && Tokenizer.IsWordChar(span[pos]))
+                {
+                    var wordStart = pos;
+                    var nextUrlStart = urlRanges != null && urlIdx < urlRanges.Count ? urlRanges[urlIdx].Start : len;
+                    while (pos < nextUrlStart && Tokenizer.IsWordChar(span[pos]))
+                        pos++;
+
+                    var wordSpan = span.Slice(wordStart, pos - wordStart);
+                    if (EmoteCache.Exists(wordSpan))
+                    {
+                        var wordStr = wordSpan.ToString();
+                        if (!Plugin.Config.BlockedEmotes.Contains(wordStr))
+                        {
+                            EnsureList(ci);
+                            chunkModified = true;
+
+                            if (wordStart > sentenceStart)
+                                AddChunkWithMessage(text.NewWithStyle(chunk, content.Substring(sentenceStart, wordStart - sentenceStart)));
+
+                            AddChunkWithMessage(new TextChunk(chunk.Source, EmotePayload.ResolveEmote(wordStr), wordStr) { FallbackColor = text.FallbackColor });
+                            sentenceStart = pos;
+                        }
+                    }
+
+                    continue;
+                }
+
+                pos++;
+            }
+
+            if (chunkModified)
+            {
+                if (sentenceStart < len)
+                    AddChunkWithMessage(text.NewWithStyle(chunk, content.Substring(sentenceStart)));
+            }
+            else
+            {
+                newChunks?.Add(chunk);
             }
         }
 
-        return newChunks;
+        return newChunks ?? oldChunks;
     }
 
     public unsafe void DecodeTextParam()

@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Text;
 using ChatTwo.Code;
 using ChatTwo.Util;
 using Dalamud.Game.Text.SeStringHandling;
@@ -66,6 +67,24 @@ public class TextChunk : Chunk
     [Key(6)] public string Content;
 
     [IgnoreMember] public Vector4? Color;
+
+    [IgnoreMember] private string? _cachedUtf8Source;
+    [IgnoreMember] private byte[]? _cachedUtf8Bytes;
+
+    /// <summary>
+    /// Returns cached UTF-8 bytes for <see cref="Content"/>, avoiding per-frame allocations during ImGui text wrapping.
+    /// </summary>
+    public byte[] GetUtf8Bytes()
+    {
+        var content = Content ?? "";
+        if (ReferenceEquals(_cachedUtf8Source, content) && _cachedUtf8Bytes != null)
+            return _cachedUtf8Bytes;
+
+        var bytes = content.Length == 0 ? [] : Encoding.UTF8.GetBytes(content);
+        _cachedUtf8Bytes = bytes;
+        _cachedUtf8Source = content;
+        return bytes;
+    }
 
     private TextChunk(Chunk chunk, string content) : base(chunk.Source, chunk.Link)
     {

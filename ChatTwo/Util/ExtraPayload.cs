@@ -1,67 +1,80 @@
 ﻿namespace ChatTwo.Util;
 
-public class ColorPayload
+public static class ColorPayload
 {
     private const byte StartByte = 2;
 
-    public bool Enabled;
-    public uint Color;
-    public uint UnshiftedColor;
+    public static bool TryParse(ReadOnlySpan<byte> data, out bool enabled, out uint color)
+        => TryParse(data, out enabled, out color, out _);
 
-    public static ColorPayload? From(byte[] data)
+    public static bool TryParse(ReadOnlySpan<byte> data, out bool enabled, out uint color, out uint unshiftedColor)
     {
-        using var stream = new MemoryStream(data);
-        if (stream.ReadByte() != StartByte || stream.ReadByte() != 0x13)
-            return null;
+        enabled = false;
+        color = 0;
+        unshiftedColor = 0;
 
-        stream.ReadByte(); // skip the length byte;
+        if (data.Length < 4 || data[0] != StartByte || data[1] != 0x13)
+            return false;
 
-        var typeByte = stream.ReadByte();
-        var payload = new ColorPayload();
+        // data[2] is the length byte
+        var typeByte = data[3];
         switch (typeByte)
         {
             case 0xEC:
-                payload.Enabled = false;
-                return payload;
+                enabled = false;
+                return true;
             case 0xE9:
-                var param = stream.ReadByte();
-                var globalValue = (uint) GlobalParametersCache.GetValue(param - 2);
-                payload.Enabled = true;
-                payload.UnshiftedColor = globalValue;
-                payload.Color = ColourUtil.ArgbToRgba(globalValue);
-
-                return payload;
+                if (data.Length < 5)
+                    return false;
+                var param = data[4];
+                var globalValue = (uint)GlobalParametersCache.GetValue(param - 2);
+                enabled = true;
+                unshiftedColor = globalValue;
+                color = ColourUtil.ArgbToRgba(globalValue);
+                return true;
             case >= 0xF0 and <= 0xFE:
                 // From: https://github.com/NotAdam/Lumina/blob/master/src/Lumina/Text/Expressions/IntegerExpression.cs#L119-L128
-                uint ShiftAndThrowIfZero(int v, int shift)
+                var mask = typeByte + 1;
+                var idx = 4;
+                var argbValue = 0u;
+
+                if ((mask & 8) != 0)
                 {
-                    return v switch
-                    {
-                        // ReSharper disable once LocalizableElement
-                        -1 => throw new ArgumentException("Encountered premature end of input (unexpected EOF).", nameof(v)),
-                        // ReSharper disable once LocalizableElement
-                        0 => throw new ArgumentException("Encountered premature end of input (unexpected null character).", nameof(v)),
-                        _ => (uint)v << shift,
-                    };
+                    if (idx >= data.Length || data[idx] == 0)
+                        throw new ArgumentException("Encountered premature end of input (unexpected EOF).", nameof(data));
+                    argbValue |= (uint)data[idx++] << 24;
+                }
+                else
+                {
+                    argbValue |= 0xFF000000u;
                 }
 
-                typeByte += 1;
-                var argbValue = 0u;
-                if ((typeByte & 8) != 0)
-                    argbValue |= ShiftAndThrowIfZero(stream.ReadByte(), 24);
-                else
-                    argbValue |= 0xFF000000u;
+                if ((mask & 4) != 0)
+                {
+                    if (idx >= data.Length || data[idx] == 0)
+                        throw new ArgumentException("Encountered premature end of input (unexpected EOF).", nameof(data));
+                    argbValue |= (uint)data[idx++] << 16;
+                }
 
-                if( (typeByte & 4) != 0 ) argbValue |= ShiftAndThrowIfZero( stream.ReadByte(), 16 );
-                if( (typeByte & 2) != 0 ) argbValue |= ShiftAndThrowIfZero( stream.ReadByte(), 8 );
-                if( (typeByte & 1) != 0 ) argbValue |= ShiftAndThrowIfZero( stream.ReadByte(), 0 );
+                if ((mask & 2) != 0)
+                {
+                    if (idx >= data.Length || data[idx] == 0)
+                        throw new ArgumentException("Encountered premature end of input (unexpected EOF).", nameof(data));
+                    argbValue |= (uint)data[idx++] << 8;
+                }
 
-                payload.Enabled = true;
-                payload.Color = ColourUtil.ArgbToRgba(argbValue);
+                if ((mask & 1) != 0)
+                {
+                    if (idx >= data.Length || data[idx] == 0)
+                        throw new ArgumentException("Encountered premature end of input (unexpected EOF).", nameof(data));
+                    argbValue |= data[idx++];
+                }
 
-                return payload;
+                enabled = true;
+                color = ColourUtil.ArgbToRgba(argbValue);
+                return true;
             default:
-                return null;
+                return false;
         }
     }
 }

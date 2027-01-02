@@ -47,6 +47,79 @@ public partial class ChatLog : Window, IChatWindow
     public readonly List<bool> PopOutDocked = [];
     public readonly HashSet<Guid> PopOutWindows = [];
 
+    // Cached override style (refreshed at most every 2s or on config change)
+    private string? _cachedStyleName;
+    private StyleModel? _cachedStyleModel;
+    private long _lastStyleRefresh;
+
+    // Cached CWLS / LS sidebar slot names and formatted labels
+    private long _lastLinkshellRefresh;
+    private readonly string?[] _cwlsNames = new string?[8];
+    private readonly string[] _cwlsLabels = new string[8];
+    private readonly string?[] _lsNames = new string?[8];
+    private readonly string[] _lsLabels = new string[8];
+
+    // Cached channel name chunks for the current input bar
+    private Tab? _cachedChTab;
+    private InputChannel _cachedChChannel = InputChannel.Invalid;
+    private InputChannel _cachedChTempChannel = InputChannel.Invalid;
+    private bool _cachedChUseTemp;
+    private InputChannel? _cachedChFixed;
+    private TellTarget? _cachedChTell;
+    private TellTarget? _cachedChTempTell;
+    private TellTarget? _cachedChTabTell;
+    private string? _cachedChExtraOverride;
+    private bool _cachedChScreenshot;
+    private List<Chunk>? _cachedChNameRef;
+    private int _cachedChNameCount = -1;
+    private Chunk[]? _cachedChResult;
+
+    // Static reusable rendering helpers to avoid per-frame allocations
+    private static readonly Chunk[] EmptyContentChunks = [new TextChunk(ChunkSource.Content, null, " ")];
+    private static readonly string[] SmallUnreadBadges = Enumerable.Range(0, 100).Select(i => $"({i})").ToArray();
+    private static readonly string[] SmallRepeatLabels = Enumerable.Range(0, 100).Select(i => $" ({i}x)").ToArray();
+    private static DateTime _cachedToday;
+    private static long _cachedTodayTick;
+    private static readonly Dictionary<DateTime, string> DateDividerCache = [];
+
+    public StyleModel? GetCachedOverrideStyle()
+    {
+        var chosen = Plugin.Config.ChosenStyle;
+        if (chosen == null)
+            return null;
+
+        var now = InputHandler.FrameTime;
+        if (_cachedStyleName != chosen || now - _lastStyleRefresh >= 2000)
+        {
+            _cachedStyleName = chosen;
+            _lastStyleRefresh = now;
+            var styles = StyleModel.GetConfiguredStyles();
+            StyleModel? found = null;
+            if (styles != null)
+            {
+                foreach (var style in styles)
+                {
+                    if (style.Name == chosen)
+                    {
+                        found = style;
+                        break;
+                    }
+                }
+            }
+
+            _cachedStyleModel = found;
+        }
+
+        return _cachedStyleModel;
+    }
+
+    public void InvalidateStyleCache()
+    {
+        _cachedStyleName = null;
+        _cachedStyleModel = null;
+        _lastStyleRefresh = 0;
+    }
+
     public ChatLog(Plugin plugin) : base($"{Plugin.PluginName}###chat2")
     {
         Plugin = plugin;
@@ -90,6 +163,7 @@ public partial class ChatLog : Window, IChatWindow
 
     private void Login()
     {
+        _lastLinkshellRefresh = 0;
         Plugin.MessageManager.FilterAllTabsAsync();
     }
 
@@ -301,21 +375,40 @@ public partial class ChatLog : Window, IChatWindow
         }
 
         var currentTab = Plugin.CurrentTab; // local to avoid calling the getter repeatedly
-        var lastActivityTime = Plugin.AllTabs
-            .Where(tab => !tab.PopOut && (tab.UnhideOnActivity || tab == currentTab))
-            .Select(tab => tab.LastActivity)
-            .Append( InputHandler.LastActivityTime)
-            .Max();
-        return  InputHandler.FrameTime - lastActivityTime <= 1000 * Plugin.Config.InactivityHideTimeout;
+        var lastActivityTime = InputHandler.LastActivityTime;
+
+        var configTabs = Plugin.Config.Tabs;
+        for (var i = 0; i < configTabs.Count; i++)
+        {
+            var tab = configTabs[i];
+            if (!tab.PopOut && (tab.UnhideOnActivity || tab == currentTab) && tab.LastActivity > lastActivityTime)
+                lastActivityTime = tab.LastActivity;
+        }
+
+        for (var i = 0; i < Plugin.CwlsTabs.Length; i++)
+        {
+            var tab = Plugin.CwlsTabs[i];
+            if (!tab.PopOut && (tab.UnhideOnActivity || tab == currentTab) && tab.LastActivity > lastActivityTime)
+                lastActivityTime = tab.LastActivity;
+        }
+
+        for (var i = 0; i < Plugin.LsTabs.Length; i++)
+        {
+            var tab = Plugin.LsTabs[i];
+            if (!tab.PopOut && (tab.UnhideOnActivity || tab == currentTab) && tab.LastActivity > lastActivityTime)
+                lastActivityTime = tab.LastActivity;
+        }
+
+        return InputHandler.FrameTime - lastActivityTime <= 1000L * Plugin.Config.InactivityHideTimeout;
     }
 
     public override void PreDraw()
     {
-        if (Plugin.Config.KeepInputFocus &&  InputHandler.Activate)
+        if (Plugin.Config.KeepInputFocus && InputHandler.Activate)
             ImGui.SetWindowFocus(WindowName);
 
         if (Plugin.Config is { OverrideStyle: true, ChosenStyle: not null })
-            StyleModel.GetConfiguredStyles()?.FirstOrDefault(style => style.Name == Plugin.Config.ChosenStyle)?.Push();
+            GetCachedOverrideStyle()?.Push();
     }
 
     public override void PostDraw()
@@ -328,7 +421,7 @@ public partial class ChatLog : Window, IChatWindow
             InputHandler.Activate = false;
 
         if (Plugin.Config is { OverrideStyle: true, ChosenStyle: not null })
-            StyleModel.GetConfiguredStyles()?.FirstOrDefault(style => style.Name == Plugin.Config.ChosenStyle)?.Pop();
+            GetCachedOverrideStyle()?.Pop();
     }
 
     public override void OnClose()
@@ -483,40 +576,61 @@ public partial class ChatLog : Window, IChatWindow
 
     private Chunk[] ReadChannelName(Tab activeTab)
     {
+        var cur = activeTab.CurrentChannel;
+        var extraOverride = Plugin.ExtraChat.ChannelOverride?.Item1;
+        var screenshot = PlayerUtil.ScreenshotMode;
+
+        if (_cachedChResult != null
+            && ReferenceEquals(_cachedChTab, activeTab)
+            && _cachedChChannel == cur.Channel
+            && _cachedChTempChannel == cur.TempChannel
+            && _cachedChUseTemp == cur.UseTempChannel
+            && _cachedChFixed == activeTab.Channel
+            && ReferenceEquals(_cachedChTell, cur.TellTarget)
+            && ReferenceEquals(_cachedChTempTell, cur.TempTellTarget)
+            && ReferenceEquals(_cachedChTabTell, activeTab.TellTarget)
+            && _cachedChExtraOverride == extraOverride
+            && _cachedChScreenshot == screenshot
+            && ReferenceEquals(_cachedChNameRef, cur.Name)
+            && _cachedChNameCount == cur.Name.Count)
+        {
+            return _cachedChResult;
+        }
+
         Chunk[] channelNameChunks;
         // Check the temp channel before others
-        if (activeTab.CurrentChannel.UseTempChannel)
+        if (cur.UseTempChannel)
         {
-            if (activeTab.CurrentChannel.TempTellTarget != null && activeTab.CurrentChannel.TempTellTarget.IsSet())
+            if (cur.TempTellTarget != null && cur.TempTellTarget.IsSet())
             {
-                channelNameChunks = GenerateTellTargetName(activeTab.CurrentChannel.TempTellTarget);
+                channelNameChunks = GenerateTellTargetName(cur.TempTellTarget);
             }
             else
             {
                 string name;
-                if (activeTab.CurrentChannel.TempChannel.IsLinkshell())
+                if (cur.TempChannel.IsLinkshell())
                 {
-                    var idx = (uint) activeTab.CurrentChannel.TempChannel - (uint) InputChannel.Linkshell1;
+                    var idx = (uint) cur.TempChannel - (uint) InputChannel.Linkshell1;
                     var lsName = Chat.GetLinkshellName(idx);
                     name = $"LS #{idx + 1}: {lsName}";
                 }
-                else if (activeTab.CurrentChannel.TempChannel.IsCrossLinkshell())
+                else if (cur.TempChannel.IsCrossLinkshell())
                 {
-                    var idx = (uint) activeTab.CurrentChannel.TempChannel - (uint) InputChannel.CrossLinkshell1;
+                    var idx = (uint) cur.TempChannel - (uint) InputChannel.CrossLinkshell1;
                     var cwlsName = Chat.GetCrossLinkshellName(idx);
                     name = $"CWLS [{idx + 1}]: {cwlsName}";
                 }
                 else
                 {
-                    name = activeTab.CurrentChannel.TempChannel.ToChatType().Name();
+                    name = cur.TempChannel.ToChatType().Name();
                 }
 
                 channelNameChunks = [new TextChunk(ChunkSource.None, null, name)];
             }
         }
-        else if (activeTab.CurrentChannel.TellTarget?.IsSet() == true)
+        else if (cur.TellTarget?.IsSet() == true)
         {
-            channelNameChunks = GenerateTellTargetName(activeTab.CurrentChannel.TellTarget);
+            channelNameChunks = GenerateTellTargetName(cur.TellTarget);
         }
         else if (activeTab is { Channel: { } channel })
         {
@@ -534,22 +648,22 @@ public partial class ChatLog : Window, IChatWindow
                 channelNameChunks = [new TextChunk(ChunkSource.None, null, channel.IsExtraChatLinkshell() ? $"ECLS [{channel.LinkshellIndex() + 1}]" : channel.ToChatType().Name())];
             }
         }
-        else if (Plugin.ExtraChat.ChannelOverride is var (overrideName, _))
+        else if (extraOverride != null)
         {
             // If the current channel is not an ExtraChat Linkshell add a warning for the user
-            var warning = activeTab.CurrentChannel.Channel.IsExtraChatLinkshell()
+            var warning = cur.Channel.IsExtraChatLinkshell()
                 ? ""
-                : $" (Warning: {activeTab.CurrentChannel.Channel.ToChatType().Name()})";
+                : $" (Warning: {cur.Channel.ToChatType().Name()})";
 
-            channelNameChunks = [new TextChunk(ChunkSource.None, null, $"{overrideName}{warning}")];
+            channelNameChunks = [new TextChunk(ChunkSource.None, null, $"{extraOverride}{warning}")];
         }
-        else if (PlayerUtil.ScreenshotMode && activeTab.CurrentChannel.Channel is InputChannel.Tell && activeTab.CurrentChannel.TellTarget != null)
+        else if (screenshot && cur.Channel is InputChannel.Tell && cur.TellTarget != null)
         {
-            if (!string.IsNullOrWhiteSpace(activeTab.CurrentChannel.TellTarget.Name) && activeTab.CurrentChannel.TellTarget.World != 0)
+            if (!string.IsNullOrWhiteSpace(cur.TellTarget.Name) && cur.TellTarget.World != 0)
             {
                 // Note: don't use HidePlayerInString here because abbreviation settings do not affect this.
-                var playerName = PlayerUtil.HashPlayer(activeTab.CurrentChannel.TellTarget.Name, activeTab.CurrentChannel.TellTarget.World);
-                var world = Sheets.WorldSheet.TryGetRow(activeTab.CurrentChannel.TellTarget.World, out var worldRow)
+                var playerName = PlayerUtil.HashPlayer(cur.TellTarget.Name, cur.TellTarget.World);
+                var world = Sheets.WorldSheet.TryGetRow(cur.TellTarget.World, out var worldRow)
                     ? worldRow.Name.ToString()
                     : "???";
 
@@ -569,11 +683,24 @@ public partial class ChatLog : Window, IChatWindow
         }
         else
         {
-            channelNameChunks = activeTab.CurrentChannel.Name.Count > 0
-                ? activeTab.CurrentChannel.Name.ToArray()
-                : [new TextChunk(ChunkSource.None, null, activeTab.CurrentChannel.Channel.ToChatType().Name())];
+            channelNameChunks = cur.Name.Count > 0
+                ? cur.Name.ToArray()
+                : [new TextChunk(ChunkSource.None, null, cur.Channel.ToChatType().Name())];
         }
 
+        _cachedChTab = activeTab;
+        _cachedChChannel = cur.Channel;
+        _cachedChTempChannel = cur.TempChannel;
+        _cachedChUseTemp = cur.UseTempChannel;
+        _cachedChFixed = activeTab.Channel;
+        _cachedChTell = cur.TellTarget;
+        _cachedChTempTell = cur.TempTellTarget;
+        _cachedChTabTell = activeTab.TellTarget;
+        _cachedChExtraOverride = extraOverride;
+        _cachedChScreenshot = screenshot;
+        _cachedChNameRef = cur.Name;
+        _cachedChNameCount = cur.Name.Count;
+        _cachedChResult = channelNameChunks;
         return channelNameChunks;
     }
 
@@ -812,21 +939,43 @@ public partial class ChatLog : Window, IChatWindow
             ImGui.Dummy(new Vector2(1f, height));
     }
 
-    private static string FormatDateDivider(DateTime localDate)
+    private static string FormatDateDivider(DateTime localDate, long nowTicks)
     {
-        var today = DateTime.Now.Date;
-        if (localDate == today)
-            return "Today";
-        if (localDate == today.AddDays(-1))
-            return "Yesterday";
-        return localDate.Year == today.Year
-            ? localDate.ToString("MMM d")
-            : localDate.ToString("MMM d, yyyy");
+        if (nowTicks - _cachedTodayTick >= 10_000 || _cachedToday == default)
+        {
+            var today = DateTime.Now.Date;
+            if (today != _cachedToday)
+            {
+                _cachedToday = today;
+                DateDividerCache.Clear();
+            }
+
+            _cachedTodayTick = nowTicks;
+        }
+
+        if (DateDividerCache.TryGetValue(localDate, out var cached))
+            return cached;
+
+        string label;
+        if (localDate == _cachedToday)
+            label = "Today";
+        else if (localDate == _cachedToday.AddDays(-1))
+            label = "Yesterday";
+        else
+            label = localDate.Year == _cachedToday.Year
+                ? localDate.ToString("MMM d")
+                : localDate.ToString("MMM d, yyyy");
+
+        if (DateDividerCache.Count > 64)
+            DateDividerCache.Clear();
+
+        DateDividerCache[localDate] = label;
+        return label;
     }
 
-    private static void DrawDateDivider(DateTime localDate, bool isTable)
+    private void DrawDateDivider(DateTime localDate, bool isTable)
     {
-        var label = FormatDateDivider(localDate);
+        var label = FormatDateDivider(localDate, InputHandler.FrameTime);
         var scale = ImGuiHelpers.GlobalScale;
         var vPad = 3f * scale;
 
@@ -858,157 +1007,239 @@ public partial class ChatLog : Window, IChatWindow
         drawList.AddText(new Vector2(textX, startScreen.Y + vPad), textCol, label);
     }
 
+    private static int FindFirstVisibleRow(List<float> prefixY, int displayCount, float topCull)
+    {
+        // Smallest d in [0, displayCount - 1] such that prefixY[d + 1] >= topCull
+        var lo = 0;
+        var hi = displayCount - 1;
+        var ans = displayCount - 1;
+        while (lo <= hi)
+        {
+            var mid = lo + ((hi - lo) >> 1);
+            if (prefixY[mid + 1] >= topCull)
+            {
+                ans = mid;
+                hi = mid - 1;
+            }
+            else
+            {
+                lo = mid + 1;
+            }
+        }
+
+        return ans;
+    }
+
+    private static int FindLastVisibleRow(List<float> prefixY, int firstVisible, int displayCount, float bottomCull)
+    {
+        // Largest d in [firstVisible, displayCount - 1] such that prefixY[d] <= bottomCull
+        var lo = firstVisible;
+        var hi = displayCount - 1;
+        var ans = firstVisible;
+        while (lo <= hi)
+        {
+            var mid = lo + ((hi - lo) >> 1);
+            if (prefixY[mid] <= bottomCull)
+            {
+                ans = mid;
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid - 1;
+            }
+        }
+
+        return ans;
+    }
+
     private bool DrawMessages(Tab tab, PayloadHandler handler, bool isTable, bool moreCompact = false, float oldCellPaddingY = 0)
     {
         var restoredAnchor = false;
         try
         {
-            // This may produce ApplicationException which is catched below.
+            // This may produce ApplicationException which is caught below.
             using var messages = tab.Messages.GetReadOnly(3);
             if (messages.Count == 0)
                 return false;
+
+            var layout = tab.LayoutCache;
+            var currentAvailWidth = ImGui.GetContentRegionAvail().X;
 
             if (LastResize is { IsRunning: true, Elapsed.TotalSeconds: > 0.25 })
             {
                 LastResize.Stop();
                 LastResize.Reset();
-                tab.MessageHeights.Clear();
+                layout.InvalidateHeights();
             }
+
+            if (layout.LastWidth > 0f && MathF.Abs(layout.LastWidth - currentAvailWidth) > 1.5f)
+                layout.InvalidateHeights();
+
+            layout.LastWidth = currentAvailWidth;
 
             var maxLines = Math.Max(Plugin.Config.MaxLinesToRender, Plugin.Config.InitialMessagesPerTab);
             var startLine = messages.Count > maxLines ? messages.Count - maxLines : 0;
-
-            // Build display list (collapsed runs when enabled, otherwise direct indices).
             var collapseDuplicates = Plugin.Config.CollapseDuplicateMessages;
-            var displayCount = messages.Count - startLine;
-            List<(int Index, int RepeatCount)>? collapsed = null;
-            if (collapseDuplicates)
-            {
-                collapsed = new List<(int, int)>(displayCount);
-                int? lastHash = null;
-                for (var i = startLine; i < messages.Count; i++)
-                {
-                    var h = messages[i].Hash;
-                    if (lastHash == h && collapsed.Count > 0)
-                    {
-                        var last = collapsed[^1];
-                        collapsed[^1] = (last.Index, last.RepeatCount + 1);
-                    }
-                    else
-                    {
-                        collapsed.Add((i, 1));
-                        lastHash = h;
-                    }
-                }
-
-                displayCount = collapsed.Count;
-            }
-
-            if (displayCount == 0)
-                return false;
+            var showDateDividers = Plugin.Config.ShowDateDividers;
 
             var rowPaddingY = isTable && !moreCompact ? oldCellPaddingY * 2f : 0f;
             var defaultRowHeight = ImGui.GetTextLineHeightWithSpacing() + rowPaddingY;
-            var showDateDividers = Plugin.Config.ShowDateDividers;
             var dividerHeight = ImGui.GetTextLineHeight() + 6f * ImGuiHelpers.GlobalScale + rowPaddingY;
 
-            // Compute visible range in pure C# math — O(visible) ImGui calls per frame.
+            // Rebuild cached display rows only when messages or display options change.
+            var rowsDirty = layout.MessagesVersion != messages.Version
+                            || layout.MaxLines != maxLines
+                            || layout.CollapseDuplicates != collapseDuplicates
+                            || layout.ShowDateDividers != showDateDividers;
+
+            var rows = layout.Rows;
+            if (rowsDirty)
+            {
+                // Prune stale message height entries if the dictionary grew oversized
+                if (layout.KnownHeights.Count > Math.Max(512, messages.Count * 2))
+                {
+                    var trimmed = new Dictionary<Guid, float>(messages.Count);
+                    for (var i = startLine; i < messages.Count; i++)
+                    {
+                        var id = messages[i].Id;
+                        if (layout.KnownHeights.TryGetValue(id, out var kh))
+                            trimmed[id] = kh;
+                    }
+
+                    layout.KnownHeights = trimmed;
+                }
+
+                rows.Clear();
+                DateTime prevDate = default;
+                var hasPrevDate = false;
+                var lastHash = 0;
+
+                for (var i = startLine; i < messages.Count; i++)
+                {
+                    var msg = messages[i];
+                    if (collapseDuplicates && rows.Count > 0 && msg.Hash == lastHash)
+                    {
+                        var last = rows[^1];
+                        last.RepeatCount++;
+                        rows[^1] = last;
+                        continue;
+                    }
+
+                    var hasDivider = false;
+                    if (showDateDividers)
+                    {
+                        var d = msg.LocalDate;
+                        if (!hasPrevDate || prevDate != d)
+                        {
+                            hasDivider = true;
+                            prevDate = d;
+                            hasPrevDate = true;
+                        }
+                    }
+
+                    var knownH = layout.KnownHeights.TryGetValue(msg.Id, out var h) ? h : -1f;
+                    rows.Add(new Tab.TabLayoutCache.DisplayRow
+                    {
+                        MessageIndex = i,
+                        RepeatCount = 1,
+                        HasDivider = hasDivider,
+                        BaseHeight = knownH,
+                    });
+                    lastHash = msg.Hash;
+                }
+
+                layout.MessagesVersion = messages.Version;
+                layout.MaxLines = maxLines;
+                layout.CollapseDuplicates = collapseDuplicates;
+                layout.ShowDateDividers = showDateDividers;
+                layout.PrefixDirty = true;
+            }
+
+            var displayCount = rows.Count;
+            if (displayCount == 0)
+                return false;
+
+            var prefixY = layout.PrefixY;
+            var prefixDirty = layout.PrefixDirty
+                              || layout.LastIsTable != isTable
+                              || MathF.Abs(layout.LastRowPaddingY - rowPaddingY) > 0.01f
+                              || MathF.Abs(layout.LastDefaultRowHeight - defaultRowHeight) > 0.01f
+                              || MathF.Abs(layout.LastDividerHeight - dividerHeight) > 0.01f;
+
+            if (prefixDirty)
+            {
+                prefixY.Clear();
+                if (prefixY.Capacity < displayCount + 1)
+                    prefixY.Capacity = displayCount + 1;
+
+                var accum = 0f;
+                prefixY.Add(0f);
+                for (var d = 0; d < displayCount; d++)
+                {
+                    var row = rows[d];
+                    var h = (row.BaseHeight > 0f ? row.BaseHeight + rowPaddingY : defaultRowHeight)
+                            + (row.HasDivider ? dividerHeight : 0f);
+                    accum += h;
+                    prefixY.Add(accum);
+                }
+
+                layout.LastIsTable = isTable;
+                layout.LastRowPaddingY = rowPaddingY;
+                layout.LastDefaultRowHeight = defaultRowHeight;
+                layout.LastDividerHeight = dividerHeight;
+                layout.PrefixDirty = false;
+            }
+
             var scrollY = ImGui.GetScrollY();
             var viewHeight = ImGui.GetWindowHeight();
             var baseCursorY = ImGui.GetCursorPosY();
+
+            // Restore scroll anchor after prepending older history (only runs on the single frame after load)
+            if (tab.AnchorMessageId.HasValue)
+            {
+                var anchorId = tab.AnchorMessageId.Value;
+                tab.AnchorMessageId = null;
+                for (var d = 0; d < displayCount; d++)
+                {
+                    var row = rows[d];
+                    if (messages[row.MessageIndex].Id == anchorId)
+                    {
+                        var anchorY = baseCursorY + prefixY[d] + (row.HasDivider ? dividerHeight : 0f);
+                        scrollY = Math.Max(0f, anchorY - tab.AnchorOffsetFromTop);
+                        ImGui.SetScrollY(scrollY);
+                        restoredAnchor = true;
+                        break;
+                    }
+                }
+            }
+
+            // O(log N) binary search over prefix sums — zero per-message work for off-screen rows.
             var topCull = Math.Max(0f, scrollY - baseCursorY - viewHeight * 0.5f);
             var bottomCull = Math.Max(0f, scrollY - baseCursorY + viewHeight * 1.5f);
 
-            var anchorId = tab.AnchorMessageId;
-            float? anchorY = null;
+            var firstVisible = FindFirstVisibleRow(prefixY, displayCount, topCull);
+            var lastVisible = FindLastVisibleRow(prefixY, firstVisible, displayCount, bottomCull);
 
-            var firstVisible = -1;
-            var lastVisible = displayCount - 1;
-            var topSpacerHeight = 0f;
-            var bottomSpacerHeight = 0f;
-            var y = 0f;
-            DateTime? prevDate = null;
-            DateTime? dateBeforeFirstVisible = null;
-
-            for (var d = 0; d < displayCount; d++)
-            {
-                var msgIndex = collapsed != null ? collapsed[d].Index : startLine + d;
-                var msg = messages[msgIndex];
-                var msgDate = showDateDividers ? msg.Date.ToLocalTime().Date : default;
-                var hasDivider = showDateDividers && prevDate != msgDate;
-                var rowExtra = hasDivider ? dividerHeight : 0f;
-
-                var h = (tab.MessageHeights.TryGetValue(msg.Id, out var cachedH)
-                    ? cachedH + rowPaddingY
-                    : defaultRowHeight) + rowExtra;
-
-                if (anchorId.HasValue && msg.Id == anchorId.Value)
-                    anchorY = baseCursorY + y + rowExtra;
-
-                if (firstVisible == -1)
-                {
-                    if (y + h >= topCull)
-                    {
-                        firstVisible = d;
-                        topSpacerHeight = y;
-                        dateBeforeFirstVisible = prevDate;
-                    }
-                }
-                else if (y > bottomCull)
-                {
-                    lastVisible = d - 1;
-                    var rPrevDate = prevDate;
-                    for (var r = d; r < displayCount; r++)
-                    {
-                        var rIdx = collapsed != null ? collapsed[r].Index : startLine + r;
-                        var rMsg = messages[rIdx];
-                        var rDate = showDateDividers ? rMsg.Date.ToLocalTime().Date : default;
-                        var rExtra = showDateDividers && rPrevDate != rDate ? dividerHeight : 0f;
-                        rPrevDate = rDate;
-
-                        var rh = (tab.MessageHeights.TryGetValue(rMsg.Id, out var rCached)
-                            ? rCached + rowPaddingY
-                            : defaultRowHeight) + rExtra;
-                        if (anchorId.HasValue && !anchorY.HasValue && rMsg.Id == anchorId.Value)
-                            anchorY = baseCursorY + y + bottomSpacerHeight + rExtra;
-                        bottomSpacerHeight += rh;
-                    }
-
-                    break;
-                }
-
-                prevDate = msgDate;
-                y += h;
-            }
-
-            if (firstVisible == -1)
-            {
-                firstVisible = Math.Max(0, displayCount - 1);
-                topSpacerHeight = Math.Max(0f, y - defaultRowHeight);
-            }
-
-            if (anchorY.HasValue)
-            {
-                ImGui.SetScrollY(Math.Max(0f, anchorY.Value - tab.AnchorOffsetFromTop));
-                tab.AnchorMessageId = null;
-                restoredAnchor = true;
-            }
+            var topSpacerHeight = prefixY[firstVisible];
+            var bottomSpacerHeight = prefixY[displayCount] - prefixY[lastVisible + 1];
 
             EmitVerticalSpacer(topSpacerHeight, isTable, rowPaddingY);
 
+            var use24Hour = Plugin.Config.Use24HourClock;
+            var hideSameTimestamps = Plugin.Config.HideSameTimestamps;
+            var displayTimestamp = tab.DisplayTimestamp;
+            var chunkHandler = InputHandler.ChunkHandler;
             var lastTimestamp = string.Empty;
-            var renderPrevDate = dateBeforeFirstVisible;
+
             for (var d = firstVisible; d <= lastVisible; d++)
             {
-                var msgIndex = collapsed != null ? collapsed[d].Index : startLine + d;
-                var repeatCount = collapsed != null ? collapsed[d].RepeatCount : 1;
-                var message = messages[msgIndex];
-                var localTime = message.Date.ToLocalTime();
+                var row = rows[d];
+                var message = messages[row.MessageIndex];
 
-                if (showDateDividers && renderPrevDate != localTime.Date)
+                if (row.HasDivider)
                 {
-                    DrawDateDivider(localTime.Date, isTable);
-                    renderPrevDate = localTime.Date;
+                    DrawDateDivider(message.LocalDate, isTable);
                     lastTimestamp = string.Empty;
                 }
 
@@ -1020,18 +1251,18 @@ public partial class ChatLog : Window, IChatWindow
                 if (isTable)
                     ImGui.TableSetColumnIndex(0);
 
-                if (tab.DisplayTimestamp)
+                if (displayTimestamp)
                 {
-                    var timestamp = localTime.ToString("t", !Plugin.Config.Use24HourClock ? null : CultureInfo.CreateSpecificCulture("de-DE"));
+                    var timestamp = message.GetTimestamp(use24Hour);
                     if (isTable)
                     {
-                        if (!Plugin.Config.HideSameTimestamps || timestamp != lastTimestamp)
+                        if (!hideSameTimestamps || timestamp != lastTimestamp)
                         {
                             lastTimestamp = timestamp;
                             ImGui.TextUnformatted(timestamp);
 
                             if (ImGui.IsItemHovered())
-                                ImGuiUtil.Tooltip(localTime.ToString("F"));
+                                ImGuiUtil.Tooltip(message.GetFullTimestamp());
                         }
                         else
                         {
@@ -1040,7 +1271,8 @@ public partial class ChatLog : Window, IChatWindow
                     }
                     else
                     {
-                        InputHandler.ChunkHandler.DrawChunk(new TextChunk(ChunkSource.None, null, $"[{timestamp}] ") { Foreground = 0xFFFFFFFF, Color = ColourUtil.RgbaToVector4(0xFFFFFFFF)});
+                        using (ImRaii.PushColor(ImGuiCol.Text, 0xFFFFFFFFu))
+                            ImGui.TextUnformatted(message.GetBracketedTimestamp(use24Hour));
                         ImGui.SameLine();
                     }
                 }
@@ -1051,29 +1283,40 @@ public partial class ChatLog : Window, IChatWindow
                 var lineWidth = ImGui.GetContentRegionAvail().X;
                 if (message.Sender.Count > 0)
                 {
-                    InputHandler.ChunkHandler.DrawChunks(message.Sender, true, handler, lineWidth);
+                    chunkHandler.DrawChunks(message.Sender, true, handler, lineWidth, pushItemSpacing: false);
                     ImGui.SameLine();
                 }
 
                 if (message.Content.Count == 0)
-                    InputHandler.ChunkHandler.DrawChunks([new TextChunk(ChunkSource.Content, null, " ")], true, handler, lineWidth);
+                    chunkHandler.DrawChunks(EmptyContentChunks, true, handler, lineWidth, pushItemSpacing: false);
                 else
-                    InputHandler.ChunkHandler.DrawChunks(message.Content, true, handler, lineWidth);
+                    chunkHandler.DrawChunks(message.Content, true, handler, lineWidth, pushItemSpacing: false);
 
-                if (repeatCount > 1)
+                if (row.RepeatCount > 1)
                 {
                     ImGui.SameLine();
-                    InputHandler.ChunkHandler.DrawChunks(
-                        [new TextChunk(ChunkSource.None, null, $" ({repeatCount}x)") { FallbackColor = ChatType.System, Italic = true }],
-                        true,
-                        handler,
-                        ImGui.GetContentRegionAvail().X
-                    );
+                    var repeatText = row.RepeatCount < SmallRepeatLabels.Length
+                        ? SmallRepeatLabels[row.RepeatCount]
+                        : $" ({row.RepeatCount}x)";
+                    var sysCol = Plugin.Config.ChatColours.TryGetValue(ChatType.System, out var sc)
+                        ? sc
+                        : ChatType.System.DefaultColor() ?? 0xCCCCCCCCu;
+                    var italicFont = Plugin.Config.FontsEnabled && Plugin.FontManager.ItalicFont != null
+                        ? Plugin.FontManager.ItalicFont
+                        : Plugin.FontManager.AxisItalic;
+                    using (ImRaii.PushColor(ImGuiCol.Text, ColourUtil.RgbaToAbgr(sysCol)))
+                    using (italicFont.Push())
+                        ImGui.TextUnformatted(repeatText);
                 }
 
                 var measuredHeight = ImGui.GetCursorPosY() - rowStartY;
-                if (measuredHeight > 0.5f)
-                    tab.MessageHeights[message.Id] = measuredHeight;
+                if (measuredHeight > 0.5f && MathF.Abs(measuredHeight - row.BaseHeight) > 0.25f)
+                {
+                    row.BaseHeight = measuredHeight;
+                    rows[d] = row;
+                    layout.KnownHeights[message.Id] = measuredHeight;
+                    layout.PrefixDirty = true;
+                }
             }
 
             EmitVerticalSpacer(bottomSpacerHeight, isTable, rowPaddingY);
@@ -1219,7 +1462,9 @@ public partial class ChatLog : Window, IChatWindow
     {
         var itemMin = ImGui.GetItemRectMin();
         var itemMax = ImGui.GetItemRectMax();
-        var badgeText = $"({unreadCount})";
+        var badgeText = unreadCount < SmallUnreadBadges.Length
+            ? SmallUnreadBadges[unreadCount]
+            : $"({unreadCount})";
         var textSize = ImGui.CalcTextSize(badgeText);
         var padX = 4f * ImGuiHelpers.GlobalScale;
         var winRight = ImGui.GetWindowPos().X + ImGui.GetWindowContentRegionMax().X;
@@ -1239,6 +1484,39 @@ public partial class ChatLog : Window, IChatWindow
             ? ImGui.ColorConvertFloat4ToU32(accentColor.Value)
             : ImGui.GetColorU32(ImGuiCol.Text);
         drawList.AddText(new Vector2(badgeX, badgeY), textCol, badgeText);
+    }
+
+    private void RefreshLinkshellNameCacheIfNeeded()
+    {
+        var now = InputHandler.FrameTime;
+        if (_lastLinkshellRefresh != 0 && now - _lastLinkshellRefresh < 2000)
+            return;
+
+        _lastLinkshellRefresh = now;
+        for (var i = 0; i < 8; i++)
+        {
+            var cwls = Chat.GetCrossLinkshellName((uint)i);
+            if (_cwlsNames[i] != cwls || string.IsNullOrEmpty(_cwlsLabels[i]))
+            {
+                _cwlsNames[i] = cwls;
+                var empty = string.IsNullOrWhiteSpace(cwls);
+                Plugin.CwlsTabs[i].Name = empty ? $"CWLS {i + 1}" : $"[{i + 1}] {cwls}";
+                _cwlsLabels[i] = empty
+                    ? $"{i + 1}. (Empty)###cwls-tab-{i}"
+                    : $"{i + 1}. {cwls}###cwls-tab-{i}";
+            }
+
+            var ls = Chat.GetLinkshellName((uint)i);
+            if (_lsNames[i] != ls || string.IsNullOrEmpty(_lsLabels[i]))
+            {
+                _lsNames[i] = ls;
+                var empty = string.IsNullOrWhiteSpace(ls);
+                Plugin.LsTabs[i].Name = empty ? $"LS {i + 1}" : $"[{i + 1}] {ls}";
+                _lsLabels[i] = empty
+                    ? $"{i + 1}. (Empty)###ls-tab-{i}"
+                    : $"{i + 1}. {ls}###ls-tab-{i}";
+            }
+        }
     }
 
     private void DrawLinkshellSidebarDropdown(
@@ -1274,15 +1552,17 @@ public partial class ChatLog : Window, IChatWindow
         if (!treeOpen)
             return;
 
+        RefreshLinkshellNameCacheIfNeeded();
+        var cachedNames = isCrossWorld ? _cwlsNames : _lsNames;
+        var cachedLabels = isCrossWorld ? _cwlsLabels : _lsLabels;
+
         try
         {
             var drawnCount = 0;
             for (var i = 0; i < groupTabs.Length; i++)
             {
                 var slotTab = groupTabs[i];
-                var slotName = isCrossWorld
-                    ? Chat.GetCrossLinkshellName((uint)i)
-                    : Chat.GetLinkshellName((uint)i);
+                var slotName = cachedNames[i];
                 var isEmpty = string.IsNullOrWhiteSpace(slotName);
                 var isSelected = activeSlot == i || wantedSlot == i;
 
@@ -1290,13 +1570,10 @@ public partial class ChatLog : Window, IChatWindow
                     continue;
 
                 drawnCount++;
-                slotTab.Name = isEmpty ? $"{groupTitle} {i + 1}" : $"[{i + 1}] {slotName}";
 
                 var hasUnread = !isSelected && slotTab.Unread > 0;
                 var shouldHighlight = highlightEnabled && hasUnread;
-                var label = isEmpty
-                    ? $"{i + 1}. (Empty)###{idPrefix}-tab-{i}"
-                    : $"{i + 1}. {slotName}###{idPrefix}-tab-{i}";
+                var label = cachedLabels[i];
 
                 var textCol = shouldHighlight
                     ? highlightColor

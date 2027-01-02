@@ -23,8 +23,10 @@ public partial class InputPreview : Window
     private bool HasEvaluation;
     public float PreviewHeight;
 
-    private int LastLength;
+    private string? LastInput;
     private Message? PreviewMessage;
+    private Message? LastMeasuredMessage;
+    private float LastMeasuredWidth = -1f;
 
     private int CursorPosition;
     private bool NextChunkIsAutoTranslate;
@@ -50,23 +52,27 @@ public partial class InputPreview : Window
         Plugin.Framework.Update -= UpdateConditionCheck;
     }
 
-    private bool ValidDraw => !string.IsNullOrEmpty(InputHandler.ChatInput) && InputHandler.ChatInput.Length >= Plugin.Config.PreviewMinimum;
+    private bool ValidDraw => Plugin.Config.PreviewPosition != PreviewPosition.None && !string.IsNullOrEmpty(InputHandler.ChatInput) && InputHandler.ChatInput.Length >= Plugin.Config.PreviewMinimum;
     private void UpdateConditionCheck(IFramework framework)
     {
         Drawing = ValidDraw;
         if (!Drawing)
         {
-            LastLength = 0;
-            PreviewHeight = 0;
-            PreviewMessage = null;
-            HasEvaluation = false;
+            if (PreviewMessage != null)
+            {
+                LastInput = null;
+                PreviewHeight = 0;
+                PreviewMessage = null;
+                LastMeasuredMessage = null;
+                HasEvaluation = false;
+            }
 
             return;
         }
 
-        if (PreviewMessage == null || LastLength != InputHandler.ChatInput.Length)
+        if (PreviewMessage == null || LastInput != InputHandler.ChatInput)
         {
-            LastLength = InputHandler.ChatInput.Length;
+            LastInput = InputHandler.ChatInput;
 
             var bytes = Encoding.UTF8.GetBytes(InputHandler.ChatInput.Trim());
             AutoTranslate.ReplaceWithPayload(ref bytes);
@@ -74,6 +80,7 @@ public partial class InputPreview : Window
             var chunks = ChunkUtil.ToChunks(SeString.Parse(bytes), ChunkSource.Content, ChatType.Say).ToList();
             PreviewMessage = Message.FakeMessage(chunks, new ChatCode(XivChatType.Say, 0, 0));
             PreviewMessage.DecodeTextParam();
+            LastMeasuredMessage = null;
         }
 
         HasEvaluation = !Plugin.Config.OnlyPreviewIf || PreviewMessage.Content.Count > 1;
@@ -113,7 +120,11 @@ public partial class InputPreview : Window
 
     public void CalculatePreview()
     {
-        // We Pre-draw this once to get the actual height :HideThePain:
+        var availWidth = ImGui.GetContentRegionAvail().X;
+        if (ReferenceEquals(LastMeasuredMessage, PreviewMessage) && MathF.Abs(LastMeasuredWidth - availWidth) < 0.5f)
+            return;
+
+        // We Pre-draw this once whenever the preview content or width changes to get the actual height.
         PreviewHeight = 0;
 
         var pos = ImGui.GetCursorPos();
@@ -129,6 +140,8 @@ public partial class InputPreview : Window
 
         PreviewHeight = after - before;
         PreviewHeight += IsWindowMode ? ImGui.GetStyle().WindowPadding.Y * 2 : 0;
+        LastMeasuredMessage = PreviewMessage;
+        LastMeasuredWidth = availWidth;
     }
 
     public void DrawPreview()

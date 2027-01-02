@@ -25,7 +25,17 @@ public unsafe class KeybindManager : IDisposable {
 
     private bool VanillaTextInputHasFocus;
 
-    private readonly Dictionary<string, Keybind> Keybinds = new();
+    private readonly struct BoundKeybind(VirtualKey key, ModifierFlag modifier, ChannelSwitchInfo info, bool isChatOrCommand, int modifierPopCount, bool allowModifierless)
+    {
+        public readonly VirtualKey Key = key;
+        public readonly ModifierFlag Modifier = modifier;
+        public readonly ChannelSwitchInfo Info = info;
+        public readonly bool IsChatOrCommand = isChatOrCommand;
+        public readonly int ModifierPopCount = modifierPopCount;
+        public readonly bool AllowModifierless = allowModifierless;
+    }
+
+    private readonly List<BoundKeybind> ActiveKeybinds = new(32);
     private static readonly IReadOnlyDictionary<string, ChannelSwitchInfo> KeybindsToIntercept = new Dictionary<string, ChannelSwitchInfo>
     {
         ["CMD_CHAT"] = new(null),
@@ -95,7 +105,7 @@ public unsafe class KeybindManager : IDisposable {
     // focused WITHOUT modifiers. All other keys can only be used if their
     // configured keybind contains modifiers (except only SHIFT). This allows
     // for using e.g. F11 to change chat channel while typing.
-    private static readonly IReadOnlyCollection<VirtualKey> ModifierlessChatKeys = new[]
+    private static readonly HashSet<VirtualKey> ModifierlessChatKeys = new()
     {
         // VirtualKey.NO_KEY,
         // VirtualKey.LBUTTON,
@@ -311,8 +321,34 @@ public unsafe class KeybindManager : IDisposable {
 
     private void UpdateKeybinds()
     {
-        foreach (var name in KeybindsToIntercept.Keys)
-            Keybinds[name] = GetKeybind(name);
+        ActiveKeybinds.Clear();
+        foreach (var (name, info) in KeybindsToIntercept)
+        {
+            var kb = GetKeybind(name);
+            var isChatOrCommand = name is "CMD_CHAT" or "CMD_COMMAND";
+
+            if (kb.Key1 != VirtualKey.NO_KEY && Plugin.KeyState.IsVirtualKeyValid(kb.Key1))
+            {
+                ActiveKeybinds.Add(new BoundKeybind(
+                    kb.Key1,
+                    kb.Modifier1,
+                    info,
+                    isChatOrCommand,
+                    BitOperations.PopCount((uint)kb.Modifier1),
+                    ModifierlessChatKeys.Contains(kb.Key1) || kb.Modifier1 is not (ModifierFlag.None or ModifierFlag.Shift)));
+            }
+
+            if (kb.Key2 != VirtualKey.NO_KEY && Plugin.KeyState.IsVirtualKeyValid(kb.Key2))
+            {
+                ActiveKeybinds.Add(new BoundKeybind(
+                    kb.Key2,
+                    kb.Modifier2,
+                    info,
+                    isChatOrCommand,
+                    BitOperations.PopCount((uint)kb.Modifier2),
+                    ModifierlessChatKeys.Contains(kb.Key2) || kb.Modifier2 is not (ModifierFlag.None or ModifierFlag.Shift)));
+            }
+        }
     }
 
     private static ModifierFlag GetModifiers(KeyboardSource source)
@@ -429,39 +465,50 @@ public unsafe class KeybindManager : IDisposable {
         }
 
         // Only process the active combo with the most modifiers.
-        var currentBest = (VirtualKey.NO_KEY, "", 0);
-        foreach (var (toIntercept, keybind) in Keybinds)
+        var bestKey = VirtualKey.NO_KEY;
+        ChannelSwitchInfo? bestInfo = null;
+        var bestBits = -1;
+        var strict = Plugin.Config.KeybindMode == KeybindMode.Strict;
+        var flexible = Plugin.Config.KeybindMode == KeybindMode.Flexible;
+
+        for (var i = 0; i < ActiveKeybinds.Count; i++)
         {
-            if (toIntercept is "CMD_CHAT" or "CMD_COMMAND" && (ignoreChatOpen || DirectChat))
+            var entry = ActiveKeybinds[i];
+            if (entry.IsChatOrCommand && (ignoreChatOpen || DirectChat))
                 continue;
 
-            void Intercept(VirtualKey vk, ModifierFlag modifier)
-            {
-                if (!ComboPressed(source, vk, modifier, modifierState: modifierState, modifiersOnly: modifiersOnly))
-                    return;
+            if (modifiersOnly && !entry.AllowModifierless)
+                continue;
 
-                var bits = BitOperations.PopCount((uint) modifier);
-                if (bits < currentBest.Item3)
-                    return;
+            if (entry.ModifierPopCount < bestBits)
+                continue;
 
-                currentBest = (vk, toIntercept, bits);
-            }
+            var modifierMatch = strict
+                ? entry.Modifier == modifierState
+                : flexible && modifierState.HasFlag(entry.Modifier);
+            if (!modifierMatch)
+                continue;
 
-            Intercept(keybind.Key1, keybind.Modifier1);
-            Intercept(keybind.Key2, keybind.Modifier2);
+            var keyDown = source == KeyboardSource.Game
+                ? Plugin.KeyState[entry.Key]
+                : entry.Key.TryToImGui(out var imguiKey) && ImGui.IsKeyPressed(imguiKey);
+            if (!keyDown)
+                continue;
+
+            bestKey = entry.Key;
+            bestInfo = entry.Info;
+            bestBits = entry.ModifierPopCount;
         }
 
-        if (currentBest.Item1 == VirtualKey.NO_KEY)
+        if (bestKey == VirtualKey.NO_KEY || bestInfo == null)
             return;
 
-        Plugin.KeyState[currentBest.Item1] = false;
-        if (!KeybindsToIntercept.TryGetValue(currentBest.Item2, out var info))
-            return;
+        Plugin.KeyState[bestKey] = false;
 
         try
         {
-            TellReason? reason = info.Channel == InputChannel.Tell ? TellReason.Reply : null;
-            Plugin.ChatLog.Activated(new ChatActivatedArgs(info) { TellReason = reason, });
+            TellReason? reason = bestInfo.Channel == InputChannel.Tell ? TellReason.Reply : null;
+            Plugin.ChatLog.Activated(new ChatActivatedArgs(bestInfo) { TellReason = reason, });
         }
         catch (Exception ex)
         {

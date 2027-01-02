@@ -316,13 +316,13 @@ public static class ChunkUtil
                     break;
                 case PayloadType.Unknown:
                     var rawPayload = (RawPayload) payload;
-                    var colorPayload = ColorPayload.From(rawPayload.Data);
-                    if (colorPayload != null)
+                    var rawData = rawPayload.Data;
+                    if (ColorPayload.TryParse(rawData, out var colorEnabled, out var parsedColor))
                     {
-                        if (colorPayload.Enabled)
+                        if (colorEnabled)
                         {
-                            if (colorPayload.Color > 0)
-                                foreground.Push(colorPayload.Color);
+                            if (parsedColor > 0)
+                                foreground.Push(parsedColor);
                             else if (foreground.Count > 0) // Push the previous color as we don't want invisible text
                                 foreground.Push(foreground.Peek());
                         }
@@ -331,33 +331,31 @@ public static class ChunkUtil
                             foreground.Pop();
                         }
                     }
-                    else if (rawPayload.Data.Length > 1 && rawPayload.Data[1] == 0x14)
+                    else if (rawData.Length > 1 && rawData[1] == 0x14)
                     {
                         if (glow.Count > 0)
                         {
                             glow.Pop();
                         }
-                        else if (rawPayload.Data.Length > 6 && rawPayload.Data[2] == 0x05 && rawPayload.Data[3] == 0xF6)
+                        else if (rawData.Length > 6 && rawData[2] == 0x05 && rawData[3] == 0xF6)
                         {
-                            var (r, g, b) = (rawPayload.Data[4], rawPayload.Data[5], rawPayload.Data[6]);
+                            var (r, g, b) = (rawData[4], rawData[5], rawData[6]);
                             glow.Push(ColourUtil.ComponentsToRgba(r, g, b));
                         }
                     }
-                    else if (rawPayload.Data.Length > 7 && rawPayload.Data[1] == 0x27 && rawPayload.Data[3] == 0x0A)
+                    else if (rawData.Length > 7 && rawData[1] == 0x27 && rawData[3] == 0x0A)
                     {
                         // pf payload
-                        var reader = new BinaryReader(new MemoryStream(rawPayload.Data[4..]));
-                        var id = GetInteger(reader);
+                        var id = GetInteger(rawData.AsSpan(4));
                         link = new PartyFinderPayload(id);
                     }
-                    else if (rawPayload.Data.Length > 5 && rawPayload.Data[1] == 0x27 && rawPayload.Data[3] == 0x06)
+                    else if (rawData.Length > 5 && rawData[1] == 0x27 && rawData[3] == 0x06)
                     {
                         // achievement payload
-                        var reader = new BinaryReader(new MemoryStream(rawPayload.Data[4..]));
-                        var id = GetInteger(reader);
+                        var id = GetInteger(rawData.AsSpan(4));
                         link = new AchievementPayload(id);
                     }
-                    else if (rawPayload.Data is [_, (byte)MacroCode.NonBreakingSpace, _, _])
+                    else if (rawData is [_, (byte)MacroCode.NonBreakingSpace, _, _])
                     {
                         // NonBreakingSpace payload
                         Append(" ");
@@ -404,18 +402,19 @@ public static class ChunkUtil
 
     public static readonly RawPayload PeriodicRecruitmentLink = new([0x02, 0x27, 0x07, 0x08, 0x01, 0x01, 0x01, 0xFF, 0x01, 0x03]);
 
-    private static uint GetInteger(BinaryReader input)
+    private static uint GetInteger(ReadOnlySpan<byte> input)
     {
-        var num1 = (uint) input.ReadByte();
+        var idx = 0;
+        var num1 = (uint)input[idx++];
         if (num1 < 208U)
             return num1 - 1U;
 
-        var num2 = (uint) ((int) num1 + 1 & 15);
-        var numArray = new byte[4];
+        var num2 = (uint)((int)num1 + 1 & 15);
+        Span<byte> numArray = stackalloc byte[4];
         for (var index = 3; index >= 0; --index)
-            numArray[index] = (num2 & 1 << index) == 0L ? (byte) 0 : input.ReadByte();
+            numArray[index] = (num2 & (1 << index)) == 0L ? (byte)0 : input[idx++];
 
-        return BitConverter.ToUInt32(numArray, 0);
+        return BitConverter.ToUInt32(numArray);
     }
 
     // private static bool TryResolveUInt(in ReadOnlySeExpressionSpan expression, out uint value)

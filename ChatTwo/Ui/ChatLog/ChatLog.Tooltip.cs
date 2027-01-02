@@ -13,10 +13,6 @@ public partial class ChatLog
 {
     private unsafe void MoveTooltip(AddonEvent type, AddonArgs args)
     {
-        // Only move if the user has the "Next to Cursor" option selected
-        if (!Plugin.GameConfig.TryGet(UiControlOption.DetailTrackingType, out uint selected) || selected != 0)
-            return;
-
         if (LastViewport != ImGuiHelpers.MainViewport.Handle)
             return;
 
@@ -25,10 +21,11 @@ public partial class ChatLog
             return;
 
         var atkBase = (AtkUnitBase*)atk.Address;
-        if (atkBase->WindowNode == null)
+        if (atkBase->WindowNode == null || !atkBase->IsVisible)
             return;
 
-        if (!atkBase->IsVisible)
+        // Only move if the user has the "Next to Cursor" option selected
+        if (!Plugin.GameConfig.TryGet(UiControlOption.DetailTrackingType, out uint selected) || selected != 0)
             return;
 
         var component = atkBase->WindowNode->AtkResNode;
