@@ -1,10 +1,10 @@
 [
   {
-    "Author": "Infi, Anna, ari",
+    "Author": "ari (forked from Infi and Anna's Chat 2)",
     "Name": "Chat 2.1",
     "InternalName": "Chat21",
-    "AssemblyVersion": "1.45.0.0",
-    "Description": "Chat 2 is a complete rewrite of the in-game chat window as a plugin.\nIt supports:\n\n- Unlimited tabs\n- Tabs that always send to a certain channel\n- More flexible filtering\n- RGB channel colouring\n- Completely variable font size\n- Sidebar tabs\n- Unread counts\n- Emotes\n- Screenshot mode (obfuscate names)",
+    "AssemblyVersion": "1.46.0.0",
+    "Description": "A performance-tuned fork of Chat 2 with faster rendering, lower memory use, lazy-loaded chat history, sidebar CWLS/LS dropdowns, and one-click Chat 2 import.\n\nIncludes everything from Chat 2:\n- Unlimited tabs and pop-out windows\n- Tabs that always send to a set channel\n- Flexible channel filtering and RGB coloring\n- Custom fonts, font sizes, emotes, and screenshot mode\n- Smooth scrolling through large chat logs with date dividers and Jump to latest",
     "ApplicableVersion": "any",
     "RepoUrl": "https://github.com/arikirino/Chat-2.1",
     "Tags": [
@@ -19,14 +19,15 @@
     "CanUnloadAsync": false,
     "LoadPriority": 0,
     "IconUrl": "https://raw.githubusercontent.com/arikirino/Chat-2.1/main/ChatTwo/images/icon.png",
-    "Punchline": "Electric Boogaloo - ♪ A whole new chat, a new fantastic chat window ♪",
+    "Punchline": "Performance-tuned fork of Chat 2 with faster rendering, lower memory use, and one-click import.",
+    "Changelog": "- Major performance overhaul across chat rendering, scrolling, message parsing, keybinds, and history loading.\n- Lower CPU and memory use during busy raids, hunt trains, and idle play.\n- Faster startup and smoother scrolling through large chat histories.\n- Fixed a rare lock timeout issue when reading chat messages.",
     "AcceptsFeedback": true,
     "IsHide": false,
     "IsTestingExclusive": false,
-    "LastUpdate": 1798571120,
+    "LastUpdate": 1798908440,
     "DownloadCount": 0,
-    "DownloadLinkInstall": "https://github.com/arikirino/Chat-2.1/releases/download/v1.45.0/latest.zip",
-    "DownloadLinkUpdate": "https://github.com/arikirino/Chat-2.1/releases/download/v1.45.0/latest.zip",
-    "DownloadLinkTesting": "https://github.com/arikirino/Chat-2.1/releases/download/v1.45.0/latest.zip"
+    "DownloadLinkInstall": "https://github.com/arikirino/Chat-2.1/releases/download/v1.46.0/latest.zip",
+    "DownloadLinkUpdate": "https://github.com/arikirino/Chat-2.1/releases/download/v1.46.0/latest.zip",
+    "DownloadLinkTesting": "https://github.com/arikirino/Chat-2.1/releases/download/v1.46.0/latest.zip"
   }
 ]
